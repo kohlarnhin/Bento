@@ -19,6 +19,7 @@ import { StopAllProjectsDialog } from './components/StopAllProjectsDialog';
 import { UpdateDialog } from './components/UpdateDialog';
 import { useUpdater } from './hooks/useUpdater';
 import { useSettings } from './hooks/useSettings';
+import { usePermissions } from './hooks/usePermissions';
 import { useWindowMotion } from './hooks/useWindowMotion';
 import { useButtonPressMotion } from './hooks/useButtonPressMotion';
 import { SettingsDialog, type SettingsCategory } from './components/SettingsDialog';
@@ -135,6 +136,7 @@ export function App() {
   const changeFontSize = settings.changeFontSize;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('general');
+  const permissions = usePermissions(settingsOpen && settingsCategory === 'permissions' && !updater.isModalOpen);
   const terminals = useSyncExternalStore(subscribeTerminals, getTerminalSnapshot);
   const terminalCount = Object.values(terminals).filter(terminal => terminal.alive).length;
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
@@ -944,7 +946,7 @@ export function App() {
             else if (groupForm.action === 'rename') await updateGroup(groupForm.group!.id, { name });
             else { await invoke('delete_group', { id: groupForm.group!.id }); await loadProjects(); }
           }} />}</MotionPresence>
-        <MotionPresence>{settingsOpen && !updater.isModalOpen && <SettingsDialog settings={settings} updater={updater}
+        <MotionPresence>{settingsOpen && !updater.isModalOpen && <SettingsDialog settings={settings} updater={updater} permissions={permissions}
           category={settingsCategory} onCategoryChange={setSettingsCategory}
           onClose={() => setSettingsOpen(false)}
           onCheckUpdates={() => { setSettingsOpen(false); void updater.checkNow(); }} />}</MotionPresence>

@@ -1,9 +1,11 @@
 import { useState, type KeyboardEvent, type ReactNode } from 'react';
-import { Bell, Check, Info, PawPrint, SlidersHorizontal, SquareTerminal } from 'lucide-react';
+import { Bell, Check, Info, PawPrint, ShieldCheck, SlidersHorizontal, SquareTerminal } from 'lucide-react';
 import { PET_LOOK, PET_PASTIMES, readPastimesOff, writePastimesOff } from '../lib/petPastimes';
 import type { SettingsController } from '../hooks/useSettings';
 import type { UpdaterController } from '../hooks/useUpdater';
+import type { Permission, PermissionsController, PermissionStatus } from '../hooks/usePermissions';
 import { DEFAULT_TERMINAL_FONT_SIZE } from '../lib/terminalAppearance';
+import { Badge } from './ui/badge';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { Select } from './ui/select';
@@ -15,6 +17,7 @@ const categories = [
   { id: 'terminal', label: '终端', icon: SquareTerminal },
   { id: 'notifications', label: '通知', icon: Bell },
   { id: 'pet', label: '桌宠', icon: PawPrint },
+  { id: 'permissions', label: '系统权限', icon: ShieldCheck },
   { id: 'about', label: '关于', icon: Info },
 ] as const;
 
@@ -178,9 +181,67 @@ function TerminalSettings({ settings }: { settings: SettingsController }) {
   </>;
 }
 
-export function SettingsDialog({ settings, updater, category, onCategoryChange, onClose, onCheckUpdates }: {
+const permissionRows: { id: Permission; label: string; description: string; note?: string }[] = [
+  { id: 'fullDiskAccess', label: '完全磁盘访问', description: '访问 macOS 保护的文件和应用数据，包含下列三个文件夹。', note: '推荐' },
+  { id: 'desktop', label: '桌面', description: '访问桌面文件夹。' },
+  { id: 'documents', label: '文稿', description: '访问文稿文件夹。' },
+  { id: 'downloads', label: '下载', description: '访问下载文件夹。' },
+  { id: 'screenCapture', label: '屏幕录制', description: '截取或录制屏幕画面。', note: '可选' },
+  { id: 'accessibility', label: '辅助功能', description: '读取并操作其他应用的界面。', note: '可选' },
+  { id: 'automation', label: '自动化', description: '通过 Apple 事件控制其他应用，此处检测 System Events 的授权。', note: '可选' },
+];
+
+const permissionStatuses: Record<PermissionStatus, string> = {
+  granted: '已授权',
+  denied: '未授权',
+  unknown: '待检测',
+};
+
+function PermissionsSettings({ permissions }: { permissions: PermissionsController }) {
+  const actionsDisabled = !permissions.isReady || permissions.isActing;
+  return <>
+    <p className="text-[13px] leading-5 text-muted-foreground">在 AppHub 中启动的项目、终端以及终端里运行的 Claude Code / Codex 等命令，会继承 AppHub 的系统权限。</p>
+    {permissions.unsupported ? <p className="text-[13px] text-muted-foreground">系统权限管理仅在 macOS 应用中可用。</p> : <>
+      {permissions.checkError && <p role="alert" className="break-words text-xs text-destructive">{permissions.checkError}</p>}
+      <div className="settings-group" aria-busy={permissions.isChecking || permissions.isActing}>
+        {permissionRows.map(({ id, label, description, note }) => {
+          const status = permissions.getStatus(id);
+          const canRequest = id !== 'fullDiskAccess' && status !== 'granted';
+          const needsRestart = id === 'screenCapture' && permissions.screenCaptureNeedsRestart;
+          return <SettingsRow key={id} label={<div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>{label}</span>
+            {note && <Badge variant="outline">{note}</Badge>}
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted-foreground">
+              <span aria-hidden="true" className="h1-status-dot" data-tone={status === 'granted' ? 'running' : undefined} />
+              {permissionStatuses[status]}
+            </span>
+          </div>} description={<>
+            <p>{description}</p>
+            {needsRestart && <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Button type="button" variant="outline" size="sm" disabled={actionsDisabled}
+                onClick={() => void permissions.restart()}>重启 Bento 生效</Button>
+              {status !== 'granted' && <span>请先在系统设置中开启。</span>}
+            </div>}
+          </>} error={permissions.actionError?.permission === id && <p role="alert" className="h1-list-note">{permissions.actionError.message}</p>}>
+            <div className="ml-auto flex max-w-full flex-wrap justify-end gap-1.5">
+              {canRequest && <Button type="button" variant="outline" size="sm" disabled={actionsDisabled}
+                aria-label={`请求授权（${label}）`} onClick={() => void permissions.request(id)}>请求授权</Button>}
+              <Button type="button" variant="outline" size="sm" disabled={actionsDisabled}
+                aria-label={`打开系统设置（${label}）`} onClick={() => void permissions.openSettings(id)}>打开系统设置</Button>
+              <Button type="button" variant="link" size="sm" disabled={permissions.isChecking || permissions.isActing}
+                aria-label={`重新检测（${label}）`} onClick={() => permissions.recheck(id)}>重新检测</Button>
+            </div>
+          </SettingsRow>;
+        })}
+      </div>
+    </>}
+  </>;
+}
+
+export function SettingsDialog({ settings, updater, permissions, category, onCategoryChange, onClose, onCheckUpdates }: {
   settings: SettingsController;
   updater: UpdaterController;
+  permissions: PermissionsController;
   category: SettingsCategory;
   onCategoryChange: (category: SettingsCategory) => void;
   onClose: () => void;
@@ -197,6 +258,7 @@ export function SettingsDialog({ settings, updater, category, onCategoryChange, 
       <FeatureRow settings={settings} feature="terminal.programNotices" label="终端程序通知" description="终端里的其他程序发出系统通知时（OSC 9 / 777），在 Bento 后台转为通知" />
     </SettingsGroup>,
     pet: <PetSettings settings={settings} />,
+    permissions: <PermissionsSettings permissions={permissions} />,
     about: <div className="settings-group">
       <SettingsRow label={<>版本 <span className="tabular-nums">v{version}</span></>}>
         <Button variant="outline" size="sm" className="shrink-0" onClick={onCheckUpdates}>检查更新</Button>
@@ -242,7 +304,7 @@ export function SettingsDialog({ settings, updater, category, onCategoryChange, 
       <div className="flex min-h-0 min-w-0 flex-col">
         <DialogHeader className="shrink-0 pb-5 pl-[clamp(12px,3vw,30px)] pr-14 pt-6">
           <DialogTitle className="text-[23px] leading-8"><span className="sr-only">设置 · </span>{categories[activeIndex].label}</DialogTitle>
-          <DialogDescription className="sr-only">管理外观、启动、终端、通知、桌宠和更新设置。</DialogDescription>
+          <DialogDescription className="sr-only">管理外观、启动、终端、通知、桌宠、系统权限和更新设置。</DialogDescription>
         </DialogHeader>
         {categories.map(({ id }) => <div key={id} id={`settings-panel-${id}`} role="tabpanel"
           aria-labelledby={`settings-tab-${id}`} hidden={category !== id} tabIndex={category === id ? 0 : undefined}

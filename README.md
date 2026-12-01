@@ -183,11 +183,23 @@ python3 scripts/manage_project.py delete my-app
 
 确认「更新并重启」后，Bento 会先下载、验证签名并安装。成功后重启会停止由 Bento 启动的项目，以及打开的终端中运行的命令；下载或安装失败时，这些任务继续运行。
 
+## 签名与系统权限
+
+在 macOS 上打开「设置 → 系统权限」，可以查看和申请完全磁盘访问、桌面、文稿和下载文件夹访问，以及可选的屏幕录制、辅助功能和自动化。在 Bento 中启动的项目、终端以及终端里运行的 Claude Code / Codex 等命令，会继承 Bento 的系统权限。
+
+完全磁盘访问包含这三个文件夹的访问权限。也可以用「请求授权」单独检测并授权某个文件夹。屏幕录制授权后可用「重启 Bento 生效」。自动化按目标应用分别授权，此页检测的是 System Events。
+
+macOS 发布包使用与 Codex Portal 共用的固定自签名证书 `Kohlarnhin Code Signing`，应用标识为 `com.apphub.app`。从 ad-hoc 签名的旧版升级到切换签名的这一版后，请在 macOS 系统设置中重新授权一次。后续更新沿用同一张证书和应用标识时，macOS 会保留已授予的系统权限。
+
+维护者应备份 `~/.config/kohlarnhin-signing/certificate.p12` 和 `certificate-password.txt`，持续使用这一套证书、私钥与密码。发布工作流从仓库的 `MACOS_CERTIFICATE`（p12 的 Base64 内容）和 `MACOS_CERTIFICATE_PASSWORD` 导入签名身份，并验证构建产物和 DMG 内应用的签名。任一 secret 缺失时，工作流会记录警告并回退到 ad-hoc 签名。
+
+`./start.sh build` 使用钥匙串中有效的 `Kohlarnhin Code Signing` 身份，找不到时使用 ad-hoc 签名。仅有 p12 文件时，可在钥匙串访问中导入并为代码签名设置信任。构建时也可通过 `APPLE_SIGNING_IDENTITY` 指定证书指纹，或设为 `-` 使用 ad-hoc 签名。
+
 ## 开发与构建
 
 正式版本由 GitHub 从 `release` 分支构建并发布到 [GitHub Releases](https://github.com/kohlarnhin/Bento/releases)。下载适合自己 Mac 的 DMG：`Bento_<版本>_arm64.dmg` 用于 **Apple 芯片**，`Bento_<版本>_x64.dmg` 用于 **Intel**。打开 DMG，把 `Bento.app` 拖到「Applications」即可安装。
 
-应用使用 ad-hoc 签名，尚未经过 Apple 公证。macOS 15 首次打开被拦截时，先尝试打开一次，再到「系统设置 → 隐私与安全性」点击「仍要打开」并确认；也可以在终端执行后重新打开：
+应用尚未经过 Apple 公证。macOS 15 首次打开被拦截时，先尝试打开一次，再到「系统设置 → 隐私与安全性」点击「仍要打开」并确认；也可以在终端执行后重新打开：
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Bento.app

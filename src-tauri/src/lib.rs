@@ -23,6 +23,7 @@ mod tray;
 mod pet;
 mod git;
 mod settings;
+mod permissions;
 mod snippets;
 mod sidebar;
 mod autostart;
@@ -778,6 +779,10 @@ pub fn run() {
         open_config_file,
         settings::get_settings,
         settings::set_setting,
+        permissions::permissions_status,
+        permissions::permission_request,
+        permissions::permission_open_settings,
+        permissions::permissions_restart,
         traffic_lights::set_traffic_light_layout,
         autostart::autostart_status,
         autostart::set_autostart,

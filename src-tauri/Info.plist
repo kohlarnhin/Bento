@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Bento 需要发送 Apple 事件，以便在项目和终端任务中控制 System Events 等应用。</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Bento 需要访问桌面文件夹，以便打开其中的项目并在终端中使用这些文件。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Bento 需要访问文稿文件夹，以便打开其中的项目并在终端中使用这些文件。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Bento 需要访问下载文件夹，以便打开其中的项目并在终端中使用这些文件。</string>
+</dict>
+</plist>

@@ -72,6 +72,7 @@ case "$MODE" in
     ;;
 
   build|--build|-b)
+    source "$DIR/scripts/macos-signing-identity.sh"
     echo "🔨 正在构建 Bento 本地测试应用 (.app)，不用于分发..."
     if [ "$PACKAGE_MANAGER" = "pnpm" ]; then
       pnpm tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'

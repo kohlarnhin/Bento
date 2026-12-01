@@ -97,11 +97,66 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Prepare macOS signing identity
+        id: macos-signing
+        timeout-minutes: 5
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$MACOS_CERTIFICATE" || -z "$MACOS_CERTIFICATE_PASSWORD" ]]; then
+            echo '::warning::A macOS signing secret is missing. Using ad-hoc signing for macOS.'
+            echo 'identity=-' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          umask 077
+          SIGNING_DIR="${RUNNER_TEMP}/bento-signing"
+          KEYCHAIN="$SIGNING_DIR/signing.keychain-db"
+          PKCS12="$SIGNING_DIR/certificate.p12"
+          CERTIFICATE="$SIGNING_DIR/certificate.pem"
+          mkdir -m 700 "$SIGNING_DIR"
+          trap 'rm -f "$PKCS12"' EXIT
+
+          printf '%s' "$MACOS_CERTIFICATE" | /usr/bin/base64 -D > "$PKCS12"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$PKCS12" -k "$KEYCHAIN" -f pkcs12 -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security find-certificate -c 'Kohlarnhin Code Signing' -p "$KEYCHAIN" > "$CERTIFICATE"
+          if ! sudo -n security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$CERTIFICATE"; then
+            echo '::error::The macOS runner could not set code-signing trust in the System keychain.'
+            exit 1
+          fi
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+
+          KEYCHAINS=("$KEYCHAIN")
+          PREVIOUS_KEYCHAINS="$(security list-keychains -d user)"
+          while IFS='"' read -r _ existing_path _; do
+            if [[ -n "$existing_path" && "$existing_path" != "$KEYCHAIN" ]]; then
+              KEYCHAINS+=("$existing_path")
+            fi
+          done <<< "$PREVIOUS_KEYCHAINS"
+          security list-keychains -d user -s "${KEYCHAINS[@]}"
+
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" |
+            awk -F'"' '$2 == "Kohlarnhin Code Signing" { split($1, fields, " "); print fields[2] }')"
+          if [[ ! "$IDENTITY" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo '::error::Expected one valid Kohlarnhin Code Signing identity in the temporary keychain.'
+            exit 1
+          fi
+          printf 'identity=%s\n' "$IDENTITY" >> "$GITHUB_OUTPUT"
+
       - name: Build and sign updater bundle
         id: tauri
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.macos-signing.outputs.identity }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
@@ -116,6 +171,7 @@ jobs:
           APP_TARGET: ${{ matrix.target }}
           APP_ARCH: ${{ matrix.arch }}
           ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+          SIGNING_IDENTITY: ${{ steps.macos-signing.outputs.identity }}
         shell: bash
         run: |
           set -euo pipefail
@@ -129,12 +185,40 @@ jobs:
           mkdir -p "$RELEASE_DIR"
           DMG_PATH="${RELEASE_DIR}/Bento_${APP_VERSION}_${APP_ARCH}.dmg"
           STAGING_DIR="$(mktemp -d)"
-          trap 'rm -rf "$STAGING_DIR"' EXIT
+          MOUNT_DIR="$STAGING_DIR/mount"
+          MOUNTED=false
+          cleanup() {
+            if [[ "$MOUNTED" == true ]]; then
+              hdiutil detach "$MOUNT_DIR" || return 1
+            fi
+            rm -rf "$STAGING_DIR"
+          }
+          trap cleanup EXIT
+
+          verify_app_signature() {
+            local app="$1" dr
+            local requirement='identifier "com.apphub.app"'
+            codesign --verify --deep --strict "$app"
+            if ! dr="$(codesign -d -r- "$app" 2>&1)"; then
+              printf '%s\n' "$dr"
+              return 1
+            fi
+            printf '%s\n' "$dr"
+            if [[ "$SIGNING_IDENTITY" != "-" ]]; then
+              if [[ "$dr" == *cdhash* || "$dr" != *"certificate leaf"* ]]; then
+                echo "::error::Expected a designated requirement tied to the leaf certificate: $app"
+                return 1
+              fi
+              requirement+=" and certificate leaf = H\"$SIGNING_IDENTITY\""
+            fi
+            codesign --verify --strict -R="$requirement" "$app"
+          }
 
           if [[ ! -d "$APP_PATH" ]]; then
             echo "::error::Missing app bundle: ${APP_PATH}"
             exit 1
           fi
+          verify_app_signature "$APP_PATH"
           cp -a "$APP_PATH" "$STAGING_DIR/"
           ln -s /Applications "$STAGING_DIR/Applications"
           hdiutil create -volname "Bento" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
@@ -142,6 +226,12 @@ jobs:
             echo "::error::Missing or empty DMG: ${DMG_PATH}"
             exit 1
           fi
+          mkdir "$MOUNT_DIR"
+          hdiutil attach "$DMG_PATH" -readonly -nobrowse -mountpoint "$MOUNT_DIR"
+          MOUNTED=true
+          verify_app_signature "$MOUNT_DIR/Bento.app"
+          hdiutil detach "$MOUNT_DIR"
+          MOUNTED=false
 
           node <<'NODE'
           const fs = require('node:fs');
@@ -167,6 +257,21 @@ jobs:
           path: ${{ runner.temp }}/release/
           if-no-files-found: error
           compression-level: 0
+
+      - name: Remove temporary macOS signing keychain
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGNING_DIR="${RUNNER_TEMP}/bento-signing"
+          KEYCHAIN="$SIGNING_DIR/signing.keychain-db"
+          if [[ -f "$KEYCHAIN" ]]; then
+            security delete-keychain "$KEYCHAIN"
+          fi
+          if [[ -d "$SIGNING_DIR" ]]; then
+            rm -f "$SIGNING_DIR/certificate.pem" "$SIGNING_DIR/certificate.p12"
+            rmdir "$SIGNING_DIR"
+          fi
 
   publish:
     needs: [verify, build-macos]

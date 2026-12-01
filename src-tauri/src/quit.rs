@@ -9,6 +9,12 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 #[derive(Default)]
 pub struct QuitPending(AtomicBool);
 
+#[derive(Clone, Copy)]
+enum ExitAction {
+    Quit,
+    Restart,
+}
+
 pub fn install_menu(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let menu = Menu::default(app)?;
     #[cfg(debug_assertions)]
@@ -84,6 +90,14 @@ pub fn install_menu(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub fn request(app: &AppHandle) {
+    request_exit(app, ExitAction::Quit);
+}
+
+pub fn request_restart(app: &AppHandle) {
+    request_exit(app, ExitAction::Restart);
+}
+
+fn request_exit(app: &AppHandle, action: ExitAction) {
     if app.state::<QuitPending>().0.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -105,7 +119,7 @@ pub fn request(app: &AppHandle) {
             .filter(|session| session.alive)
             .count();
         if ids.is_empty() && terminals == 0 {
-            app.exit(0);
+            finish(&app, action, true);
             return;
         }
         let names = tauri::async_runtime::spawn_blocking(move || {
@@ -133,30 +147,34 @@ pub fn request(app: &AppHandle) {
             ));
         }
         let message = lines.join("\n\n");
+        let (title, confirm_button) = match action {
+            ExitAction::Quit => ("退出 Bento？", "停止并退出"),
+            ExitAction::Restart => ("重启 Bento？", "停止并重启"),
+        };
         crate::reopen_main_window(&app);
         #[cfg(debug_assertions)]
-        if let Some(confirm) = crate::debug_e2e::quit_answer("退出 Bento？", &message) {
+        if let Some(confirm) = crate::debug_e2e::quit_answer(title, &message) {
             // Keep the simulated dialog open like a real one, so repeated requests can be tested.
             tokio::time::sleep(crate::debug_e2e::quit_answer_delay()).await;
-            finish(&app, confirm);
+            finish(&app, action, confirm);
             return;
         }
         let dialog_app = app.clone();
         app.dialog()
             .message(message)
-            .title("退出 Bento？")
+            .title(title)
             .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                "停止并退出".into(),
-                "取消".into(),
-            ))
-            .show(move |confirmed| finish(&dialog_app, confirmed));
+            .buttons(MessageDialogButtons::OkCancelCustom(confirm_button.into(), "取消".into()))
+            .show(move |confirmed| finish(&dialog_app, action, confirmed));
     });
 }
 
-fn finish(app: &AppHandle, confirmed: bool) {
+fn finish(app: &AppHandle, action: ExitAction, confirmed: bool) {
     if confirmed {
-        app.exit(0);
+        match action {
+            ExitAction::Quit => app.exit(0),
+            ExitAction::Restart => app.request_restart(),
+        }
     } else {
         app.state::<QuitPending>().0.store(false, Ordering::SeqCst);
     }
