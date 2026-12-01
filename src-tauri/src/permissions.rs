@@ -115,7 +115,7 @@ pub(crate) fn mark_restart_recheck(app: &tauri::AppHandle) {
 }
 
 /// 读取重启复检标记。存在时显示主窗口，登录时启动的 Bento 也能看到复检结果。
-/// 标记在权限页显示结果后才清除，没看到结果就退出时下次启动仍会提示。
+/// 标记在用户确认看到结果后才清除，没看到结果就退出时下次启动仍会提示。
 #[tauri::command]
 pub(crate) fn permissions_restart_recheck_pending(app: tauri::AppHandle) -> bool {
     let pending = restart_recheck_path(&app).is_some_and(|path| path.is_file());
@@ -125,7 +125,7 @@ pub(crate) fn permissions_restart_recheck_pending(app: tauri::AppHandle) -> bool
     pending
 }
 
-/// 权限页显示复检结果后清除标记。
+/// 用户确认看到复检结果后清除标记。
 #[tauri::command]
 pub(crate) fn permissions_clear_restart_recheck(app: tauri::AppHandle) {
     if let Some(path) = restart_recheck_path(&app) {

@@ -51,7 +51,7 @@ export function usePermissions(enabled: boolean) {
     if (unsupported) return;
     if (!checkedOnStartup.current && !enabled) {
       // 启动后静默复检屏幕录制，系统权限页打开后以整页检测为准。
-      // 重启复检标记由原生端在用户确认重启后写入，这里只读取；权限页显示结果后再清除。
+      // 重启复检标记由原生端在用户确认重启后写入，这里只读取；用户确认看到结果后再清除。
       const afterRestart = invoke<boolean>('permissions_restart_recheck_pending').catch(() => false);
       void invoke<PermissionStatus>('permission_recheck', { permission: 'screenCapture' })
         .then(async result => {
@@ -163,12 +163,9 @@ export function usePermissions(enabled: boolean) {
     return runAction('screenCapture', '重启 Bento 失败', () => invoke<void>('permissions_restart'));
   };
 
-  useEffect(() => {
-    if (!enabled || restartRecheck === null) return;
-    void invoke<void>('permissions_clear_restart_recheck').catch(() => undefined);
-  }, [enabled, restartRecheck]);
-
   const dismissRestartRecheck = () => {
+    // 用户点「知道了」才清除标记；窗口被隐藏或直接退出时，下次启动仍会提示。
+    void invoke<void>('permissions_clear_restart_recheck').catch(() => undefined);
     setRestartRecheck(null);
     setRestartRecheckError(null);
   };

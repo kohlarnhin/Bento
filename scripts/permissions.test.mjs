@@ -321,7 +321,7 @@ test('重启并复检只请求原生重启，确认后的标记由原生端写�
   assert.deepEqual(calls.at(-1), ['permissions_restart', {}]);
 });
 
-test('重启后读到原生标记时显示复检结果，权限页显示后才清除标记', async t => {
+test('重启后读到原生标记时显示复检结果，点知道了才清除标记', async t => {
   const { render, calls } = await setup(t, {
     enabled: false,
     commands: { permissions_restart_recheck_pending: () => true, permission_recheck: () => 'denied' },
@@ -330,6 +330,9 @@ test('重启后读到原生标记时显示复检结果，权限页显示后才�
   assert.match(markup(render()), /重启后复检：屏幕录制未授权/);
   assert.ok(!calls.some(([command]) => command === 'permissions_clear_restart_recheck'));
   render(true);
+  await settle();
+  assert.ok(!calls.some(([command]) => command === 'permissions_clear_restart_recheck'));
+  render(true).dismissRestartRecheck();
   await settle();
   assert.ok(calls.some(([command]) => command === 'permissions_clear_restart_recheck'));
   render().dismissRestartRecheck();
