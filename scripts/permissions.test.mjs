@@ -334,9 +334,9 @@ test('重启后读到原生标记时显示复检结果，点知道了才清除�
   assert.ok(!calls.some(([command]) => command === 'permissions_clear_restart_recheck'));
   render(true).dismissRestartRecheck();
   await settle();
-  assert.ok(calls.some(([command]) => command === 'permissions_clear_restart_recheck'));
-  render().dismissRestartRecheck();
-  assert.equal(render().restartRecheck, null);
+  assert.equal(render(true).restartRecheck, null);
+  assert.doesNotMatch(markup(render(true)), /重启后复检/);
+  assert.equal(calls.filter(([command]) => command === 'permissions_clear_restart_recheck').length, 1);
 });
 
 test('重启失败时显示错误', async t => {
