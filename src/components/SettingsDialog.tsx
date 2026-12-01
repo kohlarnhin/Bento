@@ -234,7 +234,7 @@ export function PermissionsSettings({ permissions }: { permissions: PermissionsC
               <Button type="button" variant="outline" size="sm" disabled={actionsDisabled || permissions.isChecking}
                 onClick={() => void permissions.restart()}>{screenCaptureRestart === 'activate' ? '重启 Bento 生效' : '重启并复检'}</Button>}
           </>} error={permissions.actionError?.permission === id && <p role="alert" className="h1-list-note">{permissions.actionError.message}</p>}>
-            <div className="ml-auto flex max-w-full flex-wrap justify-end gap-1.5">
+            <div className="ml-auto flex shrink-0 items-center justify-end gap-1.5 max-[480px]:max-w-full max-[480px]:flex-wrap">
               {canRequest && <Button type="button" variant="outline" size="sm" disabled={actionsDisabled}
                 aria-label={`请求授权（${label}）`} onClick={() => void permissions.request(id)}>请求授权</Button>}
               <Button type="button" variant="outline" size="sm" disabled={actionsDisabled}
