@@ -195,33 +195,44 @@ const permissionStatuses: Record<PermissionStatus, string> = {
   granted: '已授权',
   denied: '未授权',
   unknown: '待检测',
+  unavailable: '无法检测',
 };
 
-function PermissionsSettings({ permissions }: { permissions: PermissionsController }) {
+export function PermissionsSettings({ permissions }: { permissions: PermissionsController }) {
   const actionsDisabled = !permissions.isReady || permissions.isActing;
   return <>
-    <p className="text-[13px] leading-5 text-muted-foreground">在 AppHub 中启动的项目、终端以及终端里运行的 Claude Code / Codex 等命令，会继承 AppHub 的系统权限。</p>
+    <p className="text-[13px] leading-5 text-muted-foreground">在 Bento 中启动的项目、终端以及终端里运行的 Claude Code / Codex 等命令，会继承 Bento 的系统权限。</p>
     {permissions.unsupported ? <p className="text-[13px] text-muted-foreground">系统权限管理仅在 macOS 应用中可用。</p> : <>
+      <p className="text-xs leading-4 text-muted-foreground">重新检测桌面、文稿或下载文件夹时，macOS 可能弹出授权提示。</p>
       {permissions.checkError && <p role="alert" className="break-words text-xs text-destructive">{permissions.checkError}</p>}
+      {permissions.restartRecheck !== null && <div role="status" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        {permissions.restartRecheckError
+          ? <span role="alert" className="break-words text-destructive">{permissions.restartRecheckError}</span>
+          : <span>重启后复检：屏幕录制{permissionStatuses[permissions.restartRecheck]}{permissions.restartRecheck === 'granted' ? '' : '，请在系统设置中确认已为 Bento 开启。'}</span>}
+        <Button type="button" variant="link" size="sm" onClick={permissions.dismissRestartRecheck}>知道了</Button>
+      </div>}
       <div className="settings-group" aria-busy={permissions.isChecking || permissions.isActing}>
         {permissionRows.map(({ id, label, description, note }) => {
           const status = permissions.getStatus(id);
           const canRequest = id !== 'fullDiskAccess' && status !== 'granted';
-          const needsRestart = id === 'screenCapture' && permissions.screenCaptureNeedsRestart;
+          const screenCaptureRestart = id === 'screenCapture' ? permissions.screenCaptureRestart : null;
           return <SettingsRow key={id} label={<div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span>{label}</span>
             {note && <Badge variant="outline">{note}</Badge>}
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] text-muted-foreground">
               <span aria-hidden="true" className="h1-status-dot" data-tone={status === 'granted' ? 'running' : undefined} />
-              {permissionStatuses[status]}
+              {permissions.isLastFolderCheck(id) ? `上次检测 · ${permissionStatuses[status]}` : permissionStatuses[status]}
             </span>
           </div>} description={<>
             <p>{description}</p>
-            {needsRestart && <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Button type="button" variant="outline" size="sm" disabled={actionsDisabled}
-                onClick={() => void permissions.restart()}>重启 Bento 生效</Button>
-              {status !== 'granted' && <span>请先在系统设置中开启。</span>}
+            {screenCaptureRestart === 'confirm' && <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span>请确认已在系统设置中为 Bento 开启屏幕录制。</span>
+              <Button type="button" variant="outline" size="sm" disabled={actionsDisabled || permissions.isChecking}
+                onClick={permissions.confirmScreenCaptureToggle}>我已开启</Button>
             </div>}
+            {(screenCaptureRestart === 'activate' || screenCaptureRestart === 'recheck') &&
+              <Button type="button" variant="outline" size="sm" disabled={actionsDisabled || permissions.isChecking}
+                onClick={() => void permissions.restart()}>{screenCaptureRestart === 'activate' ? '重启 Bento 生效' : '重启并复检'}</Button>}
           </>} error={permissions.actionError?.permission === id && <p role="alert" className="h1-list-note">{permissions.actionError.message}</p>}>
             <div className="ml-auto flex max-w-full flex-wrap justify-end gap-1.5">
               {canRequest && <Button type="button" variant="outline" size="sm" disabled={actionsDisabled}
@@ -229,7 +240,7 @@ function PermissionsSettings({ permissions }: { permissions: PermissionsControll
               <Button type="button" variant="outline" size="sm" disabled={actionsDisabled}
                 aria-label={`打开系统设置（${label}）`} onClick={() => void permissions.openSettings(id)}>打开系统设置</Button>
               <Button type="button" variant="link" size="sm" disabled={permissions.isChecking || permissions.isActing}
-                aria-label={`重新检测（${label}）`} onClick={() => permissions.recheck(id)}>重新检测</Button>
+                aria-label={`重新检测（${label}）`} onClick={() => void permissions.recheck(id)}>重新检测</Button>
             </div>
           </SettingsRow>;
         })}

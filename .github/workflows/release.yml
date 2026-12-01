@@ -75,6 +75,8 @@ jobs:
           - target: x86_64-apple-darwin
             arch: x64
     runs-on: macos-latest
+    env:
+      MACOS_CERTIFICATE_SHA256: b546a8d5e45197c255752e969aad870561cc3814fe71823f7b5180416843582b
     steps:
       - name: Check out the release commit
         uses: actions/checkout@v7
@@ -107,9 +109,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$MACOS_CERTIFICATE" || -z "$MACOS_CERTIFICATE_PASSWORD" ]]; then
-            echo '::warning::A macOS signing secret is missing. Using ad-hoc signing for macOS.'
-            echo 'identity=-' >> "$GITHUB_OUTPUT"
-            exit 0
+            echo '::error::MACOS_CERTIFICATE and MACOS_CERTIFICATE_PASSWORD are required for a release.'
+            exit 1
           fi
 
           umask 077
@@ -128,6 +129,12 @@ jobs:
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security import "$PKCS12" -k "$KEYCHAIN" -f pkcs12 -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security find-certificate -c 'Kohlarnhin Code Signing' -p "$KEYCHAIN" > "$CERTIFICATE"
+          CERTIFICATE_SHA256="$(openssl x509 -in "$CERTIFICATE" -outform DER | openssl dgst -sha256 -r | awk '{print $1}')"
+          if [[ "$CERTIFICATE_SHA256" != "$MACOS_CERTIFICATE_SHA256" ]]; then
+            echo '::error::The imported Kohlarnhin Code Signing certificate does not match the pinned SHA-256 fingerprint.'
+            exit 1
+          fi
+          CERTIFICATE_SHA1="$(openssl x509 -in "$CERTIFICATE" -outform DER | openssl dgst -sha1 -r | awk '{print toupper($1)}')"
           if ! sudo -n security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$CERTIFICATE"; then
             echo '::error::The macOS runner could not set code-signing trust in the System keychain.'
             exit 1
@@ -145,8 +152,8 @@ jobs:
 
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" |
             awk -F'"' '$2 == "Kohlarnhin Code Signing" { split($1, fields, " "); print fields[2] }')"
-          if [[ ! "$IDENTITY" =~ ^[[:xdigit:]]{40}$ ]]; then
-            echo '::error::Expected one valid Kohlarnhin Code Signing identity in the temporary keychain.'
+          if [[ "$IDENTITY" != "$CERTIFICATE_SHA1" ]]; then
+            echo '::error::Expected one valid code-signing identity matching the pinned certificate in the temporary keychain.'
             exit 1
           fi
           printf 'identity=%s\n' "$IDENTITY" >> "$GITHUB_OUTPUT"
@@ -184,8 +191,11 @@ jobs:
           RELEASE_DIR="${RUNNER_TEMP}/release"
           mkdir -p "$RELEASE_DIR"
           DMG_PATH="${RELEASE_DIR}/Bento_${APP_VERSION}_${APP_ARCH}.dmg"
+          UPDATER_PATH="${RELEASE_DIR}/Bento_${APP_VERSION}_${APP_ARCH}.app.tar.gz"
           STAGING_DIR="$(mktemp -d)"
+          DMG_SOURCE="$STAGING_DIR/dmg"
           MOUNT_DIR="$STAGING_DIR/mount"
+          UPDATER_DIR="$STAGING_DIR/updater"
           MOUNTED=false
           cleanup() {
             if [[ "$MOUNTED" == true ]]; then
@@ -196,22 +206,34 @@ jobs:
           trap cleanup EXIT
 
           verify_app_signature() {
-            local app="$1" dr
-            local requirement='identifier "com.apphub.app"'
-            codesign --verify --deep --strict "$app"
-            if ! dr="$(codesign -d -r- "$app" 2>&1)"; then
-              printf '%s\n' "$dr"
+            local app="$1" verification_dir dr expected_dr leaf_sha256
+            local requirement="identifier \"com.apphub.app\" and certificate leaf = H\"$SIGNING_IDENTITY\""
+            verification_dir="$(mktemp -d "$STAGING_DIR/verify.XXXXXX")"
+            codesign --verify --verbose --deep --strict -R="$requirement" "$app"
+            dr="$(codesign --display -r- --entitlements "$verification_dir/entitlements.plist" --xml \
+              --extract-certificates="$verification_dir/certificate" "$app")"
+            printf '%s\n' "$dr"
+            expected_dr="$(csreq -r "=$requirement" -t)"
+            if [[ "${dr#\# }" != "designated => $expected_dr" ]]; then
+              echo "::error::Unexpected designated requirement: $app"
               return 1
             fi
-            printf '%s\n' "$dr"
-            if [[ "$SIGNING_IDENTITY" != "-" ]]; then
-              if [[ "$dr" == *cdhash* || "$dr" != *"certificate leaf"* ]]; then
-                echo "::error::Expected a designated requirement tied to the leaf certificate: $app"
-                return 1
-              fi
-              requirement+=" and certificate leaf = H\"$SIGNING_IDENTITY\""
+            leaf_sha256="$(openssl dgst -sha256 -r "$verification_dir/certificate0" | awk '{print $1}')"
+            if [[ "$leaf_sha256" != "$MACOS_CERTIFICATE_SHA256" ]]; then
+              echo "::error::The app was not signed with the pinned certificate: $app"
+              return 1
             fi
-            codesign --verify --strict -R="$requirement" "$app"
+            python3 - "$app" "$verification_dir/entitlements.plist" <<'PY'
+          import plistlib
+          import sys
+
+          with open('src-tauri/Entitlements.plist', 'rb') as source:
+              expected = plistlib.load(source)
+          with open(sys.argv[2], 'rb') as source:
+              embedded = plistlib.load(source)
+          if plistlib.dumps(embedded) != plistlib.dumps(expected):
+              sys.exit(f'::error::Unexpected signed entitlements: {sys.argv[1]}')
+          PY
           }
 
           if [[ ! -d "$APP_PATH" ]]; then
@@ -219,9 +241,10 @@ jobs:
             exit 1
           fi
           verify_app_signature "$APP_PATH"
-          cp -a "$APP_PATH" "$STAGING_DIR/"
-          ln -s /Applications "$STAGING_DIR/Applications"
-          hdiutil create -volname "Bento" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
+          mkdir "$DMG_SOURCE"
+          cp -a "$APP_PATH" "$DMG_SOURCE/"
+          ln -s /Applications "$DMG_SOURCE/Applications"
+          hdiutil create -volname "Bento" -srcfolder "$DMG_SOURCE" -ov -format UDZO "$DMG_PATH"
           if [[ ! -s "$DMG_PATH" ]]; then
             echo "::error::Missing or empty DMG: ${DMG_PATH}"
             exit 1
@@ -233,9 +256,8 @@ jobs:
           hdiutil detach "$MOUNT_DIR"
           MOUNTED=false
 
-          node <<'NODE'
+          node - "$UPDATER_PATH" <<'NODE'
           const fs = require('node:fs');
-          const path = require('node:path');
           const bundle = JSON.parse(process.env.ARTIFACT_PATHS).find(file => file.endsWith('.app.tar.gz'));
           if (!bundle) throw new Error('Missing signed macOS updater bundle');
           for (const file of [bundle, `${bundle}.sig`]) {
@@ -244,11 +266,13 @@ jobs:
             if (!stat.isFile() || stat.size === 0) throw new Error(`Empty or invalid updater artifact: ${file}`);
           }
           if (!fs.readFileSync(`${bundle}.sig`, 'utf8').trim()) throw new Error('Empty updater signature');
-          const filename = `Bento_${process.env.APP_VERSION}_${process.env.APP_ARCH}.app.tar.gz`;
-          const destination = path.join(process.env.RUNNER_TEMP, 'release', filename);
+          const destination = process.argv[2];
           fs.copyFileSync(bundle, destination);
           fs.copyFileSync(`${bundle}.sig`, `${destination}.sig`);
           NODE
+          mkdir "$UPDATER_DIR"
+          tar -xzf "$UPDATER_PATH" -C "$UPDATER_DIR"
+          verify_app_signature "$UPDATER_DIR/Bento.app"
 
       - name: Store macOS release files
         uses: actions/upload-artifact@v7

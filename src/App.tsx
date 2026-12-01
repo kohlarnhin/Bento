@@ -344,6 +344,20 @@ export function App() {
     dialogOpen.current = true;
     setSettingsOpen(true);
   }, []);
+  // 「重启并复检」后自动回到系统权限页展示复检结果；已有对话框时，关闭后再打开一次。
+  const dialogBusy = dialogOpen.current;
+  const restartRecheckShown = useRef(false);
+  useEffect(() => {
+    if (permissions.restartRecheck === null) {
+      restartRecheckShown.current = false;
+      return;
+    }
+    if (restartRecheckShown.current || dialogOpen.current) return;
+    restartRecheckShown.current = true;
+    dialogOpen.current = true;
+    setSettingsCategory('permissions');
+    setSettingsOpen(true);
+  }, [permissions.restartRecheck, dialogBusy]);
   const openProjectConfig = useCallback((project: ProjectConfig, focusPort?: DashboardConflict, scanOnOpen = false) => {
     if (dialogOpen.current) return;
     dialogOpen.current = true;

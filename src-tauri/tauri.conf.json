@@ -43,6 +43,7 @@
       "icons/icon.ico"
     ],
     "macOS": {
+      "signingIdentity": "-",
       "entitlements": "Entitlements.plist",
       "hardenedRuntime": true
     }

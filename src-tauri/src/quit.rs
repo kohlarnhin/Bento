@@ -12,7 +12,8 @@ pub struct QuitPending(AtomicBool);
 #[derive(Clone, Copy)]
 enum ExitAction {
     Quit,
-    Restart,
+    /// 为 true 时，确认重启后登记一次「重启并复检」。
+    Restart(bool),
 }
 
 pub fn install_menu(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -93,8 +94,8 @@ pub fn request(app: &AppHandle) {
     request_exit(app, ExitAction::Quit);
 }
 
-pub fn request_restart(app: &AppHandle) {
-    request_exit(app, ExitAction::Restart);
+pub fn request_restart(app: &AppHandle, recheck_permissions: bool) {
+    request_exit(app, ExitAction::Restart(recheck_permissions));
 }
 
 fn request_exit(app: &AppHandle, action: ExitAction) {
@@ -149,7 +150,7 @@ fn request_exit(app: &AppHandle, action: ExitAction) {
         let message = lines.join("\n\n");
         let (title, confirm_button) = match action {
             ExitAction::Quit => ("退出 Bento？", "停止并退出"),
-            ExitAction::Restart => ("重启 Bento？", "停止并重启"),
+            ExitAction::Restart(_) => ("重启 Bento？", "停止并重启"),
         };
         crate::reopen_main_window(&app);
         #[cfg(debug_assertions)]
@@ -173,7 +174,13 @@ fn finish(app: &AppHandle, action: ExitAction, confirmed: bool) {
     if confirmed {
         match action {
             ExitAction::Quit => app.exit(0),
-            ExitAction::Restart => app.request_restart(),
+            ExitAction::Restart(recheck_permissions) => {
+                // 只在用户确认后登记，取消或已有退出流程时不会在下次启动误开权限页。
+                if recheck_permissions {
+                    crate::permissions::mark_restart_recheck(app);
+                }
+                app.request_restart()
+            }
         }
     } else {
         app.state::<QuitPending>().0.store(false, Ordering::SeqCst);
