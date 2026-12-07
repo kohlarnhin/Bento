@@ -28,7 +28,8 @@ import { GroupDialog } from './components/GroupDialog';
 import { RemoteHostView, type RemoteView } from './components/RemoteHostView';
 import { RemoteHostDeleteDialog, RemoteHostDialog, RemoteImportDialog } from './components/RemoteHostDialogs';
 import type { RemoteHostAction } from './components/ProjectSidebar';
-import { isRemoteTerminal, REMOTE_TERMINAL_PREFIX, remoteTerminalId } from './lib/remoteHosts';
+import { hostSections, isRemoteTerminal, REMOTE_TERMINAL_PREFIX, remoteTerminalId } from './lib/remoteHosts';
+import { activeEditor, closeHostDocs, renameHostDocs } from './lib/remoteEditors';
 import Button from './components/ui/button';
 import { Toaster } from './components/ui/sonner';
 import { MotionPresence } from './components/ui/motion-presence';
@@ -319,9 +320,12 @@ export function App() {
   const visibleProjects = useMemo(() => filterSidebarProjects(projects, groups, filter, searchQuery, projectStatuses, attentionProjects, changedProjects),
     [projects, groups, searchQuery, filter, projectStatuses, attentionProjects, changedProjects]);
   const shortcutProjects = useMemo(() => visibleProjects.filter(project => !project.archived), [visibleProjects]);
+  // With the SSH filter, ⌘1–9 pick hosts in the order the sidebar lists them.
+  const shortcutHosts = useMemo(() => filter === 'remote' ? hostSections(hosts, searchQuery).flatMap(section => section.hosts) : [],
+    [filter, hosts, searchQuery]);
   const selectedProject = projects.find(project => project.id === selection?.projectId);
   const currentNavigation = {
-    projects: shortcutProjects, project: remoteHost ? undefined : selectedProject,
+    projects: shortcutProjects, hosts: shortcutHosts, project: remoteHost ? undefined : selectedProject,
     view: remoteHost ? 'overview' : selection?.view || 'overview', selection, activeSlots,
     terminal: watchedProjectId && watchedSlot ? { projectId: watchedProjectId, slot: watchedSlot } : undefined,
     remote: remoteHost && remote ? { hostId: remoteHost.id, view: remote.view } : undefined,
@@ -356,8 +360,11 @@ export function App() {
     || hostForm || importOpen || deleteHost || externalRequest.current || updater.isModalOpen);
   useEffect(() => {
     const unlisten = listen('bento-close-shortcut', () => {
-      const remoteView = navigation.current.remote?.view;
-      if (remoteView ? remoteView !== 'terminal' : navigation.current.view !== 'terminal') {
+      const remote = navigation.current.remote;
+      const remoteView = remote?.view;
+      // ⌘W closes an open file in the editor, like a terminal tab; elsewhere it hides the window.
+      const editorTab = remote?.view === 'files' && activeEditor(remote.hostId) !== null;
+      if (!editorTab && (remoteView ? remoteView !== 'terminal' : navigation.current.view !== 'terminal')) {
         void getCurrentWindow().hide().catch(error => toast.error(String(error)));
       } else if (!dialogOpen.current && !document.querySelector('[role="dialog"][data-state="open"]')) {
         closeActiveTab.current?.();
@@ -518,6 +525,8 @@ export function App() {
         return;
       }
       const key = event.key.toLowerCase();
+      // The file editor has its own ⌘F / ⌘G search.
+      if ((key === 'f' || key === 'g') && event.target instanceof Element && event.target.closest('.cm-editor')) return;
       const reveal = event.altKey && !event.shiftKey && (event.code === 'KeyR' || key === 'r');
       if (!event.metaKey || event.ctrlKey || (event.altKey && !reveal)) return;
       const focusShortcut = inTerminal && event.shiftKey && key === 'enter';
@@ -570,7 +579,10 @@ export function App() {
         if (inTerminal) terminalControls.current?.openFind();
         else { searchInput.current?.focus(); searchInput.current?.select(); }
       }
-      else {
+      else if (navigation.current.hosts.length) {
+        const host = navigation.current.hosts[Number(key) - 1];
+        if (host) selectHost(host.id);
+      } else {
         const project = navigation.current.projects[Number(key) - 1];
         if (project) selectProject(project.id);
       }
@@ -588,7 +600,7 @@ export function App() {
       sidebarDragPaths = [];
       void unlisten.then((stop) => stop());
     };
-  }, [openCreate, openSettings, openProjectConfig, handleRevealPath, openQuickSwitcher, openTerminal, openRemoteTerminal,
+  }, [openCreate, openSettings, openProjectConfig, handleRevealPath, openQuickSwitcher, openTerminal, openRemoteTerminal, selectHost,
     selectProject, selectTerminalSlot, changeFontSize, toggleFocusMode, toggleSplit, jumpToAttention]);
 
   useEffect(() => {
@@ -1024,7 +1036,9 @@ export function App() {
         </main>
 
         <UpdateDialog updater={updater} projects={managedProjects} terminalCount={terminalCount} />
-        <MotionPresence>{quickOpen && <QuickSwitcher projects={quickProjects} statuses={projectStatuses} sessions={quickSessions} onOpenAgent={openQuickAgent}
+        <MotionPresence>{quickOpen && <QuickSwitcher projects={quickProjects} hosts={hosts} hostsFirst={filter === 'remote'}
+          onSelectHost={host => { closeQuickSwitcher(); setSearchQuery(''); if (filter !== 'remote') setFilter('all'); selectHost(host.id); }}
+          statuses={projectStatuses} sessions={quickSessions} onOpenAgent={openQuickAgent}
           snippets={visibleSnippets} onRunSnippet={(project, command) => {
             closeQuickSwitcher(); void handleRunCommand(project.id, command, true);
           }}
@@ -1053,6 +1067,7 @@ export function App() {
           onSaved={host => {
             setHostForm(null);
             setHosts(previous => previous.some(item => item.id === host.id) ? previous.map(item => item.id === host.id ? host : item) : [...previous, host]);
+            renameHostDocs(host.id, host.name);
             if (!hostForm.host) { setActiveLogProject(null); setRemote({ hostId: host.id, view: 'terminal' }); }
             toast.success(hostForm.host ? '已保存' : `已添加「${host.name}」`);
           }} />}</MotionPresence>
@@ -1065,6 +1080,7 @@ export function App() {
           const id = deleteHost.id;
           setDeleteHost(null);
           setHosts(previous => previous.filter(host => host.id !== id));
+          closeHostDocs(id);
           setRemote(current => current?.hostId === id ? null : current);
         }} />}</MotionPresence>
         <MotionPresence>{settingsOpen && !updater.isModalOpen && <SettingsDialog settings={settings} updater={updater} permissions={permissions}

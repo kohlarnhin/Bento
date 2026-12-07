@@ -1,4 +1,6 @@
 import type { SftpEntry, SshHost, SshHostDraft } from '../types';
+import { pinyinMatcher } from './pinyinSearch.ts';
+import { substringMatch } from './sidebarModel.ts';
 
 /** Terminals of a remote host are keyed `ssh:<host id>` in the terminal registry. */
 export const REMOTE_TERMINAL_PREFIX = 'ssh:';
@@ -64,6 +66,23 @@ export function hostSections(hosts: SshHost[], query = ''): HostSection[] {
   return [...sections.entries()]
     .sort(([a], [b]) => a === null ? -1 : b === null ? 1 : a.localeCompare(b, 'zh-Hans-CN'))
     .map(([group, hosts]) => ({ group, hosts }));
+}
+
+export interface HostMatch { host: SshHost; name: number[]; target: number[]; rank: number }
+
+/** Hosts for the ⌘P palette: name matches first, then the user@address target, group or ssh alias,
+ * then pinyin. An empty query lists every host in saved order. */
+export function searchHosts(hosts: SshHost[], query: string): HostMatch[] {
+  const text = query.trim();
+  if (!text) return hosts.map(host => ({ host, name: [], target: [], rank: 0 }));
+  const matchesPinyin = pinyinMatcher(text);
+  return hosts.flatMap((host, index) => {
+    const name = substringMatch(host.name, text);
+    const target = substringMatch(hostTarget(host), text);
+    const other = [host.group, host.configAlias].some(value => value && substringMatch(value, text));
+    const rank = name ? (name.indices[0] === 0 ? 0 : 1) : target ? 2 : other ? 3 : matchesPinyin(host.name, host) ? 4 : -1;
+    return rank < 0 ? [] : [{ host, name: name?.indices ?? [], target: target?.indices ?? [], rank, index }];
+  }).sort((a, b) => a.rank - b.rank || a.index - b.index).map(({ index: _index, ...match }) => match);
 }
 
 export function formatSize(bytes: number | null | undefined): string {

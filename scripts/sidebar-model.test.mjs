@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { filterSidebarProjects, savedSidebarFilter, focusRailSections, fuzzyMatch, matchesSidebarFilter, moveProjectOrder, projectInitial, searchCreationActions, searchProjects, sidebarNavigation, sidebarSections, substringMatch } from '../src/lib/sidebarModel.ts';
+import { filterSidebarProjects, savedSidebarFilter, sidebarShows, focusRailSections, fuzzyMatch, matchesSidebarFilter, moveProjectOrder, projectInitial, searchCreationActions, searchProjects, sidebarNavigation, sidebarSections, substringMatch } from '../src/lib/sidebarModel.ts';
 import { sidebarContextPosition, sidebarThumb } from '../src/lib/sidebarLayout.ts';
 import pinyin from 'tiny-pinyin';
 
@@ -187,4 +187,17 @@ test('Sidebar filters retain group order, combine with search and produce one ro
   assert.deepEqual(list('pinned', 'web'), []);
   assert.equal(savedSidebarFilter('pinned'), 'pinned');
   assert.equal(savedSidebarFilter('legacy'), 'all');
+});
+
+test('SSH filter shows only remote hosts and is remembered', () => {
+  assert.equal(savedSidebarFilter('remote'), 'remote');
+  assert.equal(savedSidebarFilter('ssh'), 'all');
+  assert.deepEqual(sidebarShows('remote'), { projects: false, hosts: true });
+  assert.deepEqual(sidebarShows('all'), { projects: true, hosts: true });
+  assert.deepEqual(sidebarShows('running'), { projects: true, hosts: false });
+  assert.deepEqual(sidebarShows('pinned'), { projects: true, hosts: false });
+  const projects = [project('a'), project('b', { pinned: true })];
+  assert.deepEqual(filterSidebarProjects(projects, [], 'remote', '', {}, new Set(), new Set()), []);
+  assert.deepEqual(filterSidebarProjects(projects, [], 'all', '', {}, new Set(), new Set()).map(item => item.id), ['b', 'a']);
+  assert.equal(matchesSidebarFilter(projects[0], 'remote', {}, new Set(), new Set()), false);
 });

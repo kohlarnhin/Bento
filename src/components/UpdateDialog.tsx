@@ -1,4 +1,6 @@
+import { useSyncExternalStore } from 'react';
 import { ArrowDownToLine, ArrowRight, Loader2 } from 'lucide-react';
+import { getEditorsSnapshot, subscribeEditors } from '../lib/remoteEditors';
 import type { UpdaterController } from '../hooks/useUpdater';
 import type { ProjectConfig } from '../types';
 import Button from './ui/button';
@@ -10,6 +12,7 @@ export function UpdateDialog({ updater, projects, terminalCount }: {
   updater: UpdaterController; projects: ProjectConfig[]; terminalCount: number;
 }) {
   const { status, update, currentVersion, isBusy } = updater;
+  const unsaved = useSyncExternalStore(subscribeEditors, getEditorsSnapshot).docs.filter(doc => doc.dirty);
   const available = status === 'available' && update;
   const date = update?.date ? new Date(update.date) : null;
   const title = available ? `Bento v${update.version} 可用` : status === 'up-to-date' ? `已是最新版本（v${currentVersion}）` : status === 'error' ? '更新未完成' : isBusy ? '正在更新 Bento' : '检查更新';
@@ -33,11 +36,12 @@ export function UpdateDialog({ updater, projects, terminalCount }: {
         <ScrollArea className="h1-group max-h-52 [&_[data-radix-scroll-area-viewport]]:max-h-52">
           <p className="whitespace-pre-wrap break-words px-4 py-3 text-sm leading-relaxed select-text" data-update-notes>{update.body || '此版本暂无更新说明。'}</p>
         </ScrollArea>
-        {(projects.length > 0 || terminalCount > 0) && <Alert>
+        {(projects.length > 0 || terminalCount > 0 || unsaved.length > 0) && <Alert>
           <AlertDescription>
             <div className="flex flex-col gap-2" data-update-shutdown>
               {projects.length > 0 && <p>正在运行的项目：{projects.map(project => project.displayName || project.name).join('、')}（将被停止）</p>}
               {terminalCount > 0 && <p>打开的终端：{terminalCount} 个（其中运行的命令会被终止）</p>}
+              {unsaved.length > 0 && <p data-update-unsaved>未保存的远程文件：{unsaved.map(doc => doc.name).join('、')}（修改会丢失，请先保存）</p>}
             </div>
           </AlertDescription>
         </Alert>}

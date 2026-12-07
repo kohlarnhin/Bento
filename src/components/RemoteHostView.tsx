@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { Pencil, Plus, RotateCcw, Unplug, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SshHost } from '../types';
@@ -6,7 +6,8 @@ import { closeTerminal, getTerminal, getTerminalSnapshot, restartTerminal, termi
 import { hostTarget, remoteTerminalId } from '../lib/remoteHosts';
 import { terminalDisplayNumber } from '../lib/terminalUsability';
 import { ProjectTerminal } from './ProjectTerminal';
-import { SftpBrowser } from './SftpBrowser';
+import { RemoteFiles } from './RemoteFiles';
+import { activeEditor, getEditorsSnapshot, requestCloseDoc, subscribeEditors } from '../lib/remoteEditors';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { SegmentedControl } from './ui/segmented-control';
@@ -42,6 +43,8 @@ export function RemoteHostView({ host, view, activeSlot, slots, terminals, maxTe
   const status = slot !== undefined ? terminals[terminalKey(terminalId, slot)] : undefined;
   const atLimit = slots.length >= maxTerminals;
   const connectedCount = slots.filter(item => terminals[terminalKey(terminalId, item)]?.alive).length;
+  const editors = useSyncExternalStore(subscribeEditors, getEditorsSnapshot);
+  const unsavedFiles = editors.docs.filter(doc => doc.hostId === host.id && doc.dirty).length;
   // The remote view shows no size footer; ProjectTerminal still reports both.
   const ignore = useCallback(() => {}, []);
 
@@ -82,11 +85,18 @@ export function RemoteHostView({ host, view, activeSlot, slots, terminals, maxTe
   useImperativeHandle(closeActiveTab, () => () => {
     const { view: current, slot: target, requestClose: request } = latest.current;
     if (current === 'terminal' && target !== undefined) request(target);
+    else if (current === 'files') {
+      const editor = activeEditor(host.id);
+      if (editor) requestCloseDoc(editor);
+    }
   });
 
   const createLabel = atLimit ? `已达上限（${maxTerminals} 个），可在设置中调整` : '新建 SSH 连接 (⌘T)';
   const tabs = [
-    { value: 'files', label: <span className="workspace-tab-label" data-tab-label="文件"><span>文件</span></span> },
+    { value: 'files', title: unsavedFiles ? `文件 · ${unsavedFiles} 个未保存` : undefined,
+      label: <span className="workspace-tab-label" data-tab-label="文件"><span>文件</span>
+        {unsavedFiles > 0 && <span className="h1-status-dot terminal-tab-attention" data-tone="stopped" data-files-unsaved
+          aria-label={`${unsavedFiles} 个文件未保存`} />}</span> },
     ...(slots.length === 0 ? [{ value: 'new-terminal', label: <span className="workspace-tab-label" data-tab-label="终端"><span>终端</span></span> }] : []),
     ...slots.map(item => {
       const itemStatus = terminals[terminalKey(terminalId, item)];
@@ -135,8 +145,7 @@ export function RemoteHostView({ host, view, activeSlot, slots, terminals, maxTe
 
     <div className="workspace-views">
       <div className="workspace-view" data-workspace-view="overview" {...{ inert: view !== 'files' ? '' : undefined }}>
-        {filesOpened && <SftpBrowser key={[host.id, host.address, host.port, host.username, host.auth, host.keyPath ?? ''].join('\n')}
-          host={host} active={view === 'files'} />}
+        {filesOpened && <RemoteFiles host={host} active={view === 'files'} />}
       </div>
       <div className="workspace-view terminal-chrome" data-workspace-view="terminal" {...{ inert: view !== 'terminal' ? '' : undefined }}>
         {slot !== undefined && <div className="terminal-workspace remote-terminal" data-terminal-workspace="immersive">

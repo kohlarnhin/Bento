@@ -843,6 +843,9 @@ pub fn run() {
         remote::sftp_download,
         remote::sftp_upload,
         remote::sftp_cancel,
+        remote::sftp_read_text,
+        remote::sftp_write_text,
+        remote::remote_editor_unsaved,
         #[cfg(debug_assertions)]
         debug_e2e::e2e_report,
         #[cfg(debug_assertions)]

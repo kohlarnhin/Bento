@@ -1,10 +1,12 @@
 //! Remote hosts: saved SSH hosts, SSH terminals (the system ssh in a Bento PTY) and SFTP files.
 
+pub mod edit;
 pub mod hosts;
 pub mod known_hosts;
 pub mod sftp;
 pub mod ssh_args;
 pub mod ssh_config;
+pub mod text;
 
 use hosts::{HostDraft, SshHost};
 use serde::Serialize;
@@ -65,6 +67,8 @@ pub struct RemoteState {
     /// Passwords and passphrases that worked, kept in memory for this run only.
     secrets: Mutex<HashMap<String, sftp::UsedSecrets>>,
     transfers: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Remote files with unsaved edits in the editor ("host: path"), shown when quitting.
+    unsaved: Mutex<Vec<String>>,
 }
 
 impl RemoteState {
@@ -288,6 +292,34 @@ pub async fn sftp_remove(state: State<'_, RemoteState>, host_id: String, path: S
     let session = state.session(&host_id).await?;
     let result = sftp::remove(&session.sftp, &path).await;
     state.checked(&host_id, result).await
+}
+
+#[tauri::command]
+pub async fn sftp_read_text(state: State<'_, RemoteState>, host_id: String, path: String) -> Result<edit::TextFile, String> {
+    let session = state.session(&host_id).await?;
+    let result = edit::open_text(&session.sftp, &path).await;
+    state.checked(&host_id, result).await
+}
+
+#[tauri::command]
+pub async fn sftp_write_text(
+    state: State<'_, RemoteState>, host_id: String, path: String, text: String, eol: text::LineEnding, bom: bool,
+    expected: Option<edit::Version>,
+) -> Result<edit::SaveOutcome, String> {
+    let session = state.session(&host_id).await?;
+    let result = edit::save_text(&session.sftp, &path, &text, eol, bom, expected.as_ref()).await;
+    state.checked(&host_id, result).await
+}
+
+/// The editor reports its unsaved files, so quitting can warn about them.
+#[tauri::command]
+pub fn remote_editor_unsaved(state: State<'_, RemoteState>, files: Vec<String>) {
+    *lock(&state.unsaved) = files;
+}
+
+/// Remote files with unsaved edits, for the quit confirmation.
+pub fn unsaved_files(app: &AppHandle) -> Vec<String> {
+    app.try_state::<RemoteState>().map(|state| lock(&state.unsaved).clone()).unwrap_or_default()
 }
 
 #[derive(Clone, Serialize)]

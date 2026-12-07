@@ -5,6 +5,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { FolderOpen } from 'lucide-react';
 import type { SshAuthMethod, SshHost, SshHostDraft, SshImportCandidate } from '../types';
 import { emptyHostDraft, hostTarget, hostToDraft, parsePort, validateHostDraft } from '../lib/remoteHosts';
+import { hostDocs } from '../lib/remoteEditors';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { Input } from './ui/input';
@@ -187,12 +188,15 @@ export function RemoteImportDialog({ onClose, onImported }: { onClose: () => voi
 export function RemoteHostDeleteDialog({ host, onClose, onDeleted }: { host: SshHost; onClose: () => void; onDeleted: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const unsaved = hostDocs(host.id).filter(doc => doc.dirty);
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
     <DialogContent className="max-w-sm" data-remote-host-delete-dialog hideClose={busy}>
       <DialogHeader>
         <DialogTitle>删除「{host.name}」？</DialogTitle>
         <DialogDescription>会关闭它的终端和文件连接。服务器上的文件和 ~/.ssh 中的配置都不受影响。</DialogDescription>
       </DialogHeader>
+      {unsaved.length > 0 && <p role="alert" className="break-all text-xs text-destructive" data-remote-delete-unsaved>
+        有 {unsaved.length} 个文件未保存（{unsaved.map(doc => doc.name).join('、')}），删除后这些修改会丢失。</p>}
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
       <div className="flex justify-end gap-2">
         <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>

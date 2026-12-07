@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { ArrowDown, ArrowUp, ChevronRight, Download, File, FileUp, Folder, FolderPlus, Link2, Pencil, RefreshCw, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronRight, Download, File, FilePen, FileUp, Folder, FolderPlus, Link2, Pencil, RefreshCw, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SftpConnectResponse, SftpEntry, SftpListing, SftpPrompt, SftpTransferProgress, SshHost } from '../types';
 import {
   baseName, breadcrumbs, formatMode, formatModified, formatSize, hostTarget, isDisconnectedError, parentPath, transferPercent,
   uploadConflicts, validateEntryName, visibleEntries,
 } from '../lib/remoteHosts';
+import { canEdit, entryAction } from '../lib/remoteEditor';
 import { cn } from '../lib/utils';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -21,7 +22,16 @@ import { MotionPresence } from './ui/motion-presence';
 
 const HIDDEN_KEY = 'bento.sftp.showHidden';
 
-type Phase = 'connecting' | 'prompt' | 'ready' | 'disconnected' | 'error';
+/** idle: not connected yet (the list has not been shown). */
+export type SftpPhase = 'idle' | 'connecting' | 'prompt' | 'ready' | 'disconnected' | 'error';
+type Phase = SftpPhase;
+
+/** What the editor tabs need from the connection the file list owns. */
+export interface SftpControls {
+  reconnect: () => void;
+  markDisconnected: (message: string) => void;
+  download: (entry: SftpEntry) => void;
+}
 interface Transfer {
   id: string;
   name: string;
@@ -122,9 +132,15 @@ function EditDialog({ edit, onClose, onConfirm }: { edit: Edit; onClose: () => v
   </Dialog>;
 }
 
-export function SftpBrowser({ host, active }: { host: SshHost; active: boolean }) {
+export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
+  host: SshHost;
+  active: boolean;
+  onOpenFile?: (entry: SftpEntry) => void;
+  controls?: MutableRefObject<SftpControls | null>;
+  onPhase?: (phase: SftpPhase, message: string) => void;
+}) {
   const hostId = host.id;
-  const [phase, setPhase] = useState<Phase>('connecting');
+  const [phase, setPhase] = useState<Phase>('idle');
   const [prompt, setPrompt] = useState<SftpPrompt | null>(null);
   const [message, setMessage] = useState('');
   const [listing, setListing] = useState<SftpListing | null>(null);
@@ -268,9 +284,25 @@ export function SftpBrowser({ host, active }: { host: SshHost; active: boolean }
   };
 
   const openEntry = (entry: SftpEntry) => {
-    if (entry.kind === 'dir') void load(entry.path);
+    const action = entryAction(entry);
+    if (action === 'open') void load(entry.path);
+    else if (action === 'edit' && onOpenFile) onOpenFile(entry);
     else void download(entry);
   };
+  const editable = (entry: SftpEntry) => !!onOpenFile && canEdit(entry);
+
+  useEffect(() => { onPhase?.(phase, message); }, [onPhase, phase, message]);
+  const downloadRef = useRef(download);
+  downloadRef.current = download;
+  useEffect(() => {
+    if (!controls) return;
+    controls.current = {
+      reconnect: () => { void connect(); },
+      markDisconnected: text => { if (!mounted.current) return; setPhase('disconnected'); setMessage(text); },
+      download: entry => { void downloadRef.current(entry); },
+    };
+    return () => { controls.current = null; };
+  }, [controls, connect]);
 
   // Finder drops onto the file list upload into the folder being shown.
   const dropState = useRef({ active, ready, requestUpload });
@@ -341,6 +373,8 @@ export function SftpBrowser({ host, active }: { host: SshHost; active: boolean }
               <span className="tabular-nums">{formatModified(entry.modified)}</span>
               <span className="font-mono text-[11.5px]">{formatMode(entry.permissions, entry.kind, entry.link)}</span>
               <span className="sftp-row-actions">
+                {editable(entry) && <button type="button" title="编辑" aria-label={`编辑 ${entry.name}`} data-sftp-edit-entry
+                  onClick={event => { event.stopPropagation(); onOpenFile?.(entry); }}><FilePen /></button>}
                 {entry.kind !== 'dir' && <button type="button" title="下载" aria-label={`下载 ${entry.name}`} onClick={event => { event.stopPropagation(); void download(entry); }}><Download /></button>}
                 <button type="button" title="重命名" aria-label={`重命名 ${entry.name}`} onClick={event => { event.stopPropagation(); setEdit({ kind: 'rename', entry }); }}><Pencil /></button>
                 <button type="button" title="删除" aria-label={`删除 ${entry.name}`} onClick={event => { event.stopPropagation(); setEdit({ kind: 'delete', entry }); }}><Trash2 /></button>
@@ -350,7 +384,7 @@ export function SftpBrowser({ host, active }: { host: SshHost; active: boolean }
           {!entries.length && <p className="sftp-empty">{listing.entries.length ? '只有隐藏文件，打开「隐藏文件」开关可查看' : '此文件夹为空，可拖入文件上传'}</p>}
         </div>
       </> : <div className="sftp-state" role="status">
-        {phase === 'connecting' || phase === 'prompt' ? <><RefreshCw className="size-5 text-muted-foreground motion-safe:animate-spin" aria-hidden="true" />
+        {phase === 'idle' || phase === 'connecting' || phase === 'prompt' ? <><RefreshCw className="size-5 text-muted-foreground motion-safe:animate-spin" aria-hidden="true" />
           <p>正在连接 {hostTarget(host)}…</p></>
           : <><TriangleAlert className="size-5 text-muted-foreground" aria-hidden="true" />
             <p className="max-w-lg break-words text-center" data-sftp-error>{message || '已取消连接'}</p>
@@ -383,8 +417,10 @@ export function SftpBrowser({ host, active }: { host: SshHost; active: boolean }
     </section>}
 
     <MotionPresence>{menu && <SidebarMenu x={menu.x} y={menu.y} label={`${menu.entry.name} 操作`} onClose={() => setMenu(null)} items={[
-      ...(menu.entry.kind === 'dir' ? [{ label: '打开', icon: <Folder />, onSelect: () => void load(menu.entry.path) }]
-        : [{ label: '下载…', icon: <Download />, onSelect: () => void download(menu.entry) }]),
+      ...(menu.entry.kind === 'dir' ? [{ label: '打开', icon: <Folder />, onSelect: () => void load(menu.entry.path) }] : [
+        ...(editable(menu.entry) ? [{ label: '编辑', icon: <FilePen />, onSelect: () => onOpenFile?.(menu.entry) }] : []),
+        { label: '下载…', icon: <Download />, onSelect: () => void download(menu.entry) },
+      ]),
       { label: '重命名…', icon: <Pencil />, onSelect: () => setEdit({ kind: 'rename', entry: menu.entry }) },
       { label: '复制路径', icon: <Link2 />, onSelect: () => { void navigator.clipboard.writeText(menu.entry.path).then(() => toast.success('已复制路径'), () => toast.error('复制失败')); } },
       { label: '删除…', icon: <Trash2 />, destructive: true, separatorBefore: true, onSelect: () => setEdit({ kind: 'delete', entry: menu.entry }) },

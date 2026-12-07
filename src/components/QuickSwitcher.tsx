@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2, Focus, FolderPlus, Play, Plus, RefreshCw, Search, Square, Terminal } from 'lucide-react';
-import type { ProjectConfig, ProjectStatus, Snippet } from '../types';
+import { Columns2, Focus, FolderPlus, Play, Plus, RefreshCw, Search, Server, Square, Terminal } from 'lucide-react';
+import type { ProjectConfig, ProjectStatus, Snippet, SshHost } from '../types';
+import { hostTarget, searchHosts } from '../lib/remoteHosts';
 import type { AgentArgv, ProjectAgentSession } from '../lib/agentSessions';
 import { quickSwitcherResultKey, quickSwitcherSessionOptions } from '../lib/quickSwitcher';
 import { searchCreationActions, searchProjects, substringMatch } from '../lib/sidebarModel';
@@ -23,8 +24,12 @@ function Highlight({ text, indices }: { text: string; indices: number[] }) {
     ? <mark key={run.start} className="bg-transparent font-semibold text-foreground">{run.text}</mark> : run.text)}</>;
 }
 
-export function QuickSwitcher({ projects, statuses, sessions, snippets, onRunSnippet, terminalActions, onRescan, onClose, onCreate, onCreateGroup, onSelect, onToggle, onNewTerminal, onOpenAgent, onRunCommand }: {
+export function QuickSwitcher({ projects, hosts, hostsFirst, onSelectHost, statuses, sessions, snippets, onRunSnippet, terminalActions, onRescan, onClose, onCreate, onCreateGroup, onSelect, onToggle, onNewTerminal, onOpenAgent, onRunCommand }: {
   projects: ProjectConfig[];
+  hosts: SshHost[];
+  /** The sidebar shows SSH hosts: list them before projects, even before typing. */
+  hostsFirst: boolean;
+  onSelectHost: (host: SshHost) => void;
   statuses: Record<string, ProjectStatus>;
   sessions: ProjectAgentSession[];
   snippets: Record<string, Snippet[]>;
@@ -87,9 +92,14 @@ export function QuickSwitcher({ projects, statuses, sessions, snippets, onRunSni
     ].sort((a, b) => Number(a.pinyin) - Number(b.pinyin)),
   ];
   const projectOptions = matches.map(match => ({ ...match, id: `project:${match.project.id}`, run: () => onSelect(match.project) }));
-  const options = creationFirst ? [...actions, ...projectOptions, ...sessionOptions] : [...projectOptions, ...sessionOptions, ...actions];
-  const projectOffset = creationFirst ? actions.length : 0;
-  const sessionOffset = projectOffset + projectOptions.length;
+  const hostMatches = useMemo(() => query.trim() || hostsFirst ? searchHosts(hosts, query) : [], [hosts, query, hostsFirst]);
+  const hostOptions = hostMatches.map(match => ({ ...match, id: `host:${match.host.id}`, run: () => onSelectHost(match.host) }));
+  const options = creationFirst ? [...actions, ...(hostsFirst ? [...hostOptions, ...projectOptions] : [...projectOptions, ...hostOptions]), ...sessionOptions]
+    : [...(hostsFirst ? [...hostOptions, ...projectOptions] : [...projectOptions, ...hostOptions]), ...sessionOptions, ...actions];
+  const listOffset = creationFirst ? actions.length : 0;
+  const projectOffset = listOffset + (hostsFirst ? hostOptions.length : 0);
+  const hostOffset = listOffset + (hostsFirst ? 0 : projectOptions.length);
+  const sessionOffset = listOffset + projectOptions.length + hostOptions.length;
   const actionOffset = creationFirst ? 0 : sessionOffset + sessionOptions.length;
   const activeIndex = Math.max(0, options.findIndex(option => option.id === selectedId));
   const choose = (index: number) => {
@@ -99,7 +109,7 @@ export function QuickSwitcher({ projects, statuses, sessions, snippets, onRunSni
   };
   const activeId = options[activeIndex]?.id;
   useEffect(() => { list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' }); }, [activeIndex, activeId]);
-  const projectResults = ((matches.length > 0 || (!actions.length && !sessionOptions.length)) && <div className="h1-form-section" role="group" aria-label="项目">
+  const projectResults = ((matches.length > 0 || (!actions.length && !sessionOptions.length && !hostOptions.length)) && <div className="h1-form-section" role="group" aria-label="项目">
           <p className="h1-group-title px-2.5 pb-1 pt-3">项目 <span className="ml-1 tabular-nums opacity-60">{matches.length}</span></p>
           <div className="h1-group h1-palette-options">
           {!matches.length && <p role="status" className="px-4 py-8 text-center text-sm text-muted-foreground">没有匹配的项目</p>}
@@ -126,6 +136,26 @@ export function QuickSwitcher({ projects, statuses, sessions, snippets, onRunSni
           })}
           </div>
         </div>);
+  const hostResults = hostOptions.length > 0 && <div className="h1-form-section" role="group" aria-label="远程主机">
+    <p className="h1-group-title px-2.5 pb-1 pt-3">远程主机 <span className="ml-1 tabular-nums opacity-60">{hostOptions.length}</span></p>
+    <div className="h1-group h1-palette-options">
+      {hostOptions.map((match, index) => {
+        const optionIndex = hostOffset + index;
+        const target = hostTarget(match.host);
+        return <button key={match.id} role="option" tabIndex={-1} id={`quick-option-${optionIndex}`} aria-selected={activeIndex === optionIndex}
+          data-quick-host={match.host.id} className="choice-row flex w-full items-center gap-3 px-3 py-2 text-left outline-none"
+          onMouseDown={event => event.preventDefault()} onMouseMove={() => { if (activeIndex !== optionIndex) choose(optionIndex); }} onClick={match.run}>
+          <span className="grid size-7 shrink-0 place-items-center rounded-[7px] bg-[var(--h1-hover)] text-muted-foreground"><Server className="size-3.5" /></span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-[13px]"><Highlight text={match.host.name} indices={match.name} /></span>
+            <span className="mt-0.5 block truncate font-mono text-[11px] text-muted-foreground/75"><Highlight text={target} indices={match.target} />
+              {match.host.group && <span> · {match.host.group}</span>}</span>
+          </span>
+          {activeIndex === optionIndex && <kbd className="shrink-0 rounded border bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground">↵ 连接</kbd>}
+        </button>;
+      })}
+    </div>
+  </div>;
   const sessionResults = sessionOptions.length > 0 && <div className="h1-form-section" role="group" aria-label="AI 会话">
     <p className="h1-group-title px-2.5 pb-1 pt-3">AI 会话</p>
     <div className="h1-group h1-palette-options">
@@ -184,14 +214,17 @@ export function QuickSwitcher({ projects, statuses, sessions, snippets, onRunSni
         <Search className="size-[18px] shrink-0 text-muted-foreground" />
         <Input autoFocus role="combobox" aria-label="快速切换" aria-expanded="true" aria-autocomplete="list" aria-controls="quick-switcher-results"
           aria-activedescendant={options.length ? `quick-option-${activeIndex}` : undefined} data-quick-switcher-input
-          placeholder="搜索项目名称、路径、端口或 AI 会话…" value={query}
+          placeholder={hostsFirst ? '搜索主机、项目或 AI 会话…' : '搜索项目名称、路径、端口、主机或 AI 会话…'} value={query}
           className="h-8 min-w-0 border-0 bg-transparent px-0 text-base shadow-none focus-visible:ring-0"
           onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
           onChange={event => { setQuery(event.target.value); setSelectedId(undefined); setTargetId(null); }} />
         <button onClick={onClose} className="button-neutral rounded-full px-2 py-0.5 text-[10px]" aria-label="关闭快速切换">esc</button>
       </div>
       <div ref={list} id="quick-switcher-results" role="listbox" aria-label="项目、AI 会话与操作" className="max-h-[min(58vh,460px)] overflow-y-auto px-3 pb-3">
-        {creationFirst ? <>{actionResults}{projectResults}{sessionResults}</> : <>{projectResults}{sessionResults}{actionResults}</>}
+        {creationFirst && actionResults}
+        {hostsFirst ? <>{hostResults}{projectResults}</> : <>{projectResults}{hostResults}</>}
+        {sessionResults}
+        {!creationFirst && actionResults}
       </div>
       <footer className="h1-form-footer flex flex-wrap gap-x-5 gap-y-1 px-4 py-3 text-[11px] text-muted-foreground">
         <span>↑↓ 选择</span><span>↵ 打开</span><span>⌘↵ 启动 / 停止</span><span>⌘T 新终端</span><span>⌘N 添加</span><span>Esc 关闭</span>

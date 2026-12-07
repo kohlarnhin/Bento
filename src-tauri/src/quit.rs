@@ -119,7 +119,8 @@ fn request_exit(app: &AppHandle, action: ExitAction) {
             .iter()
             .filter(|session| session.alive)
             .count();
-        if ids.is_empty() && terminals == 0 {
+        let unsaved = crate::remote::unsaved_files(&app);
+        if ids.is_empty() && terminals == 0 && unsaved.is_empty() {
             finish(&app, action, true);
             return;
         }
@@ -147,10 +148,16 @@ fn request_exit(app: &AppHandle, action: ExitAction) {
                 "打开的终端：{terminals} 个（其中运行的命令会被终止）"
             ));
         }
+        if !unsaved.is_empty() {
+            lines.push(format!("未保存的远程文件：{}（修改会丢失）", unsaved_summary(&unsaved)));
+        }
         let message = lines.join("\n\n");
-        let (title, confirm_button) = match action {
-            ExitAction::Quit => ("退出 Bento？", "停止并退出"),
-            ExitAction::Restart(_) => ("重启 Bento？", "停止并重启"),
+        let only_unsaved = lines.len() == 1 && !unsaved.is_empty();
+        let (title, confirm_button) = match (action, only_unsaved) {
+            (ExitAction::Quit, false) => ("退出 Bento？", "停止并退出"),
+            (ExitAction::Restart(_), false) => ("重启 Bento？", "停止并重启"),
+            (ExitAction::Quit, true) => ("退出 Bento？", "放弃修改并退出"),
+            (ExitAction::Restart(_), true) => ("重启 Bento？", "放弃修改并重启"),
         };
         crate::reopen_main_window(&app);
         #[cfg(debug_assertions)]
@@ -168,6 +175,15 @@ fn request_exit(app: &AppHandle, action: ExitAction) {
             .buttons(MessageDialogButtons::OkCancelCustom(confirm_button.into(), "取消".into()))
             .show(move |confirmed| finish(&dialog_app, action, confirmed));
     });
+}
+
+fn unsaved_summary(files: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut text = files.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("、");
+    if files.len() > SHOWN {
+        text.push_str(&format!(" 等 {} 个", files.len()));
+    }
+    text
 }
 
 fn finish(app: &AppHandle, action: ExitAction, confirmed: bool) {

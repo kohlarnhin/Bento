@@ -4,7 +4,8 @@ import { ArrowDownToLine, Check, ChevronRight, FileInput, FolderOpen, FolderPlus
 import { toast } from 'sonner';
 import type { PortConflict, ProjectConfig, ProjectGroup, ProjectSelection, ProjectStatus, Snippet, SshHost, TerminalCompletion } from '../types';
 import { hostSections, hostTarget, remoteTerminalId } from '../lib/remoteHosts';
-import { moveProjectOrder, sidebarSections, type SidebarFilter, type SidebarSection } from '../lib/sidebarModel';
+import { moveProjectOrder, sidebarSections, sidebarShows, type SidebarFilter, type SidebarSection } from '../lib/sidebarModel';
+import { getEditorsSnapshot, subscribeEditors } from '../lib/remoteEditors';
 import { getProjectTerminalSlots, getTerminalSnapshot, subscribeTerminals } from '../lib/terminalRegistry';
 import { agentMinutesSince, agentNames, agentStateLabels, terminalDisplayNumber, type ProjectAgent } from '../lib/terminalUsability';
 import { cn } from '../lib/utils';
@@ -126,6 +127,9 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
   }, [remoteCollapsed]);
   const [temporaryCollapsed, setTemporaryCollapsed] = useState(new Set<string>());
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [highlightedHostId, setHighlightedHostId] = useState<string | null>(null);
+  const editors = useSyncExternalStore(subscribeEditors, getEditorsSnapshot);
+  const unsavedHosts = useMemo(() => new Set(editors.docs.filter(doc => doc.dirty).map(doc => doc.hostId)), [editors]);
   const [searchFocused, setSearchFocused] = useState(false);
   const [, setCompletionClock] = useState(0);
   const hasAgentCompletion = [...projectAgents.values()].some(({ agent }) => agent.state === 'done');
@@ -150,6 +154,8 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
   const suppressClick = useRef(false);
   const searching = searchQuery.trim().length > 0;
   const filtering = searching || filter !== 'all';
+  const shows = sidebarShows(filter);
+  const remoteOnly = filter === 'remote';
   const canReorder = !filtering && !loading && !reordering;
   const highlighted = visibleProjects.find(project => project.id === highlightedId)?.id || visibleProjects[0]?.id;
   const terminals = useSyncExternalStore(subscribeTerminals, getTerminalSnapshot);
@@ -468,15 +474,19 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
     ] });
   };
   const remoteSections = hostSections(hosts, searchQuery);
-  const showRemote = filter === 'all' && (!searching || remoteSections.length > 0);
-  const remoteOpen = searching || !remoteCollapsed;
+  const visibleHosts = remoteSections.flatMap(section => section.hosts);
+  const highlightedHost = visibleHosts.find(host => host.id === highlightedHostId)?.id || visibleHosts[0]?.id;
+  const showRemote = shows.hosts && (remoteOnly || !searching || remoteSections.length > 0);
+  const remoteOpen = searching || remoteOnly || !remoteCollapsed;
   const renderHost = (host: SshHost) => {
     const terminalId = remoteTerminalId(host.id);
     const connected = Object.values(terminals).filter(terminal => terminal.projectId === terminalId && terminal.alive).length;
     const selected = selectedHostId === host.id;
     const target = hostTarget(host);
+    const unsaved = unsavedHosts.has(host.id);
     return <div key={host.id} className="flex flex-col" data-remote-host-row={host.id}>
       <div className="sidebar-project-item sidebar-project-surface relative flex items-center" data-selected={selected || undefined}
+        data-highlighted={remoteOnly && searchFocused && highlightedHost === host.id || undefined}
         onContextMenu={event => { event.preventDefault(); hostMenu(host, event.clientX, event.clientY); }}>
         <button className="sidebar-project-row flex min-w-0 flex-1 items-center rounded-[inherit] text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
           aria-current={selected ? 'page' : undefined} aria-haspopup="menu" title={`${host.name}\n${target}`}
@@ -492,6 +502,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
             <span className="block truncate">{host.name}</span>
             {target !== host.name && <span className="sidebar-remote-target truncate">{target}</span>}
           </span>
+          {unsaved && <span className="remote-file-dirty" title="有未保存的文件" aria-label="有未保存的文件" data-host-unsaved />}
           {connected > 0 && <StatusDot tone="running" title={`${connected} 个 SSH 连接`} aria-label={`${connected} 个 SSH 连接`} />}
         </button>
       </div>
@@ -500,7 +511,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
   const remoteSection = showRemote && <div className="sidebar-group min-w-0" data-sidebar-bucket="remote">
     <div data-group-heading className="sidebar-group-heading flex min-w-0 items-center">
       <button className="sidebar-group-toggle flex min-w-0 flex-1 items-center gap-1.5 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
-        aria-expanded={remoteOpen} aria-controls="sidebar-section-remote" disabled={searching} data-group-toggle="remote"
+        aria-expanded={remoteOpen} aria-controls="sidebar-section-remote" disabled={searching || remoteOnly} data-group-toggle="remote"
         onClick={() => setRemoteCollapsed(previous => !previous)}>
         <span className="truncate">远程主机</span>
         <span className="sidebar-group-count">{hosts.length}</span>
@@ -516,6 +527,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
         {section.group && <p className="sidebar-remote-subgroup truncate" title={section.group}>{section.group}</p>}
         {section.hosts.map(renderHost)}
       </Fragment>)}
+      {searching && !visibleHosts.length && remoteOnly && <p role="status" className="break-all px-3 py-4 text-xs leading-relaxed text-muted-foreground" data-host-search-empty>没有匹配「{searchQuery.trim()}」的主机</p>}
       {!hosts.length && <div className="sidebar-remote-empty" data-remote-empty>
         <p>通过 SSH 打开服务器终端，浏览、上传和下载文件。</p>
         <div className="mt-2 flex gap-1.5">
@@ -558,12 +570,18 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
     </header>
     <div className="sidebar-search-wrap relative shrink-0">
       <Search className="pointer-events-none absolute left-3 top-1/2 size-3 -translate-y-1/2 text-[var(--h1-label)]" />
-      <Input ref={searchInputRef} type="search" placeholder="搜索项目" aria-label="搜索项目" aria-controls="project-list" data-project-search
+      <Input ref={searchInputRef} type="search" placeholder={remoteOnly ? '搜索主机' : '搜索项目'} aria-label={remoteOnly ? '搜索主机' : '搜索项目'} aria-controls="project-list" data-project-search
         className="sidebar-search [&::-webkit-search-cancel-button]:hidden" value={searchQuery}
-        onFocus={() => setSearchFocused(true)} onBlur={() => setSearchFocused(false)} onChange={event => { onSearchChange(event.target.value); setHighlightedId(null); }}
+        onFocus={() => setSearchFocused(true)} onBlur={() => setSearchFocused(false)} onChange={event => { onSearchChange(event.target.value); setHighlightedId(null); setHighlightedHostId(null); }}
         onKeyDown={event => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          if (remoteOnly && (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Enter')) {
+            event.preventDefault();
+            if (event.key === 'Enter') { if (highlightedHost) onSelectHost(highlightedHost); return; }
+            const index = Math.max(0, visibleHosts.findIndex(host => host.id === highlightedHost));
+            const next = visibleHosts[Math.max(0, Math.min(visibleHosts.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)))];
+            if (next) { setHighlightedHostId(next.id); scrollArea.current?.querySelector(`[data-remote-host-row="${CSS.escape(next.id)}"]`)?.scrollIntoView({ block: 'nearest' }); }
+          } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
             const index = Math.max(0, visibleProjects.findIndex(project => project.id === highlighted));
             const next = visibleProjects[Math.max(0, Math.min(visibleProjects.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)))];
@@ -571,7 +589,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
           } else if (event.key === 'Enter') { event.preventDefault(); if (highlighted) onSelectProject(highlighted); }
           else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (searchQuery) { onSearchChange(''); setHighlightedId(null); } else event.currentTarget.blur(); }
         }} />
-      {searchQuery ? <Button variant="ghost" size="icon-sm" className="absolute right-1 top-1/2 -translate-y-1/2" aria-label="清除搜索" onClick={() => { onSearchChange(''); setHighlightedId(null); searchInputRef.current?.focus(); }}><X className="size-3.5" /></Button>
+      {searchQuery ? <Button variant="ghost" size="icon-sm" className="absolute right-1 top-1/2 -translate-y-1/2" aria-label="清除搜索" onClick={() => { onSearchChange(''); setHighlightedId(null); setHighlightedHostId(null); searchInputRef.current?.focus(); }}><X className="size-3.5" /></Button>
         : <button aria-label="快速切换项目 (⌘P)" aria-keyshortcuts="Meta+p" title="快速切换项目 (⌘P)" className="absolute right-3 top-1/2 -translate-y-1/2 rounded py-1 text-[11px] leading-[15px] text-[var(--h1-label)] hover:bg-[var(--h1-hover)]" onClick={onQuickSwitch}>⌘P</button>}
     </div>
     <SegmentedControl<SidebarFilter> className="sidebar-filters" label="筛选项目" value={filter} onChange={onFilterChange}
@@ -581,11 +599,13 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
           label: <>运行中{runningCount > 0 && <span className="sidebar-filter-count" data-tone="running">{runningCount}</span>}</> },
         { value: 'pinned', title: `置顶 ${pinnedCount} 个`, attributes: { 'data-sidebar-filter': 'pinned' },
           label: <>置顶{pinnedCount > 0 && <span className="sidebar-filter-count">{pinnedCount}</span>}</> },
+        { value: 'remote', title: `只看 SSH 远程主机（${hosts.length} 台）`, attributes: { 'data-sidebar-filter': 'remote' },
+          label: <>SSH{hosts.length > 0 && <span className="sidebar-filter-count">{hosts.length}</span>}</> },
       ]} />
     <SidebarScrollArea ref={scrollArea} className="sidebar-scroll min-h-0 flex-1">
       <nav ref={projectList} id="project-list" aria-label="项目列表" className="relative flex min-h-full flex-col">
         <span ref={selectionMarker} className="sidebar-selection-marker" aria-hidden="true" hidden />
-        {projectsLoaded && !loading && projects.length === 0 && filter === 'all' ? <div className="h1-group mt-4 px-3 py-5 text-center" data-sidebar-empty>
+        {!shows.projects ? null : projectsLoaded && !loading && projects.length === 0 && filter === 'all' ? <div className="h1-group mt-4 px-3 py-5 text-center" data-sidebar-empty>
           <p className="text-sm font-medium text-foreground">还没有项目</p>
           <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">把项目文件夹拖到这里</p>
           <p className="mt-0.5 text-[11px] text-muted-foreground">或者</p>
@@ -599,9 +619,11 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
       </nav>
     </SidebarScrollArea>
     <footer className="sidebar-footer" data-update-footer data-managed-footer={managedCount > 0 || undefined}>
-      <Button variant="outline" className="min-w-0 flex-1 rounded-full" aria-label="添加项目" aria-keyshortcuts="Meta+n" onClick={onCreate} data-create-project>
+      {remoteOnly ? <Button variant="outline" className="min-w-0 flex-1 rounded-full" onClick={() => onAddHost('form')} data-create-host>
+        <Plus data-icon="inline-start" />添加主机
+      </Button> : <Button variant="outline" className="min-w-0 flex-1 rounded-full" aria-label="添加项目" aria-keyshortcuts="Meta+n" onClick={onCreate} data-create-project>
         <Plus data-icon="inline-start" />添加项目
-      </Button>
+      </Button>}
       <ActionTooltip label="设置" side="right">
         <Button variant="outline" className="sidebar-settings rounded-full" aria-label="设置" onClick={onOpenSettings} data-open-settings><Settings /></Button>
       </ActionTooltip>
