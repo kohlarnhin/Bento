@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { DEFAULT_TERMINAL_FONT_SIZE } from '../lib/terminalAppearance';
 import { setTerminalFontSize } from '../lib/terminalRegistry';
+import type { WindowSizeState, WindowSizeTier } from '../lib/windowSize';
 
 interface Settings {
   'terminal.fontSize': number;
@@ -78,6 +80,48 @@ export function useSettings() {
   const fontSaveQueue = useRef(Promise.resolve());
   const maxPending = useRef(false);
   const autostartPending = useRef(false);
+  const [windowSize, setWindowSize] = useState<WindowSizeState | null>(null);
+  const [windowSizeSaving, setWindowSizeSaving] = useState(false);
+  const [windowSizeError, setWindowSizeError] = useState<string | null>(null);
+  const windowSizePending = useRef(false);
+
+  // Sizes depend on the screen the window is on, so Settings re-reads them when it opens.
+  const refreshWindowSize = useCallback(async () => {
+    try {
+      setWindowSize(await invoke<WindowSizeState>('get_window_size'));
+    } catch (error) {
+      setWindowSizeError(`读取窗口大小失败：${error}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshWindowSize();
+    // The Window menu and ⌃⌘1-3 switch tiers too; every switch reports the new state here.
+    const unlisten = listen<WindowSizeState>('bento-window-size', ({ payload }) => {
+      setWindowSize(payload);
+      setWindowSizeError(null);
+    });
+    return () => { void unlisten.then(stop => stop()); };
+  }, [refreshWindowSize]);
+
+  /** Resolves to an error message, or null once the window has its new size. */
+  const changeWindowSize = useCallback(async (tier: WindowSizeTier): Promise<string | null> => {
+    if (windowSizePending.current) return null;
+    windowSizePending.current = true;
+    setWindowSizeSaving(true);
+    setWindowSizeError(null);
+    try {
+      setWindowSize(await invoke<WindowSizeState>('set_window_size', { tier }));
+      return null;
+    } catch (error) {
+      const message = String(error);
+      setWindowSizeError(message);
+      return message;
+    } finally {
+      windowSizePending.current = false;
+      setWindowSizeSaving(false);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -212,7 +256,8 @@ export function useSettings() {
     maxPerProject, maxSaving, maxError, changeMaxPerProject,
     features, featureSaving, featureError, changeFeature,
     appearance, colorScheme, appearanceSaving, appearanceError, changeAppearance,
-    autostart, autostartSaving, autostartError, changeAutostart };
+    autostart, autostartSaving, autostartError, changeAutostart,
+    windowSize, windowSizeSaving, windowSizeError, changeWindowSize, refreshWindowSize };
 }
 
 export type SettingsController = ReturnType<typeof useSettings>;

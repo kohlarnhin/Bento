@@ -63,6 +63,7 @@ pub fn install_menu(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             submenu.insert(&MenuItem::with_id(app, "apphub-close", &close_text, true, Some("CmdOrCtrl+W"))?, index)?;
         }
     }
+    crate::window_size::install_menu(app, &menu)?;
     #[cfg(debug_assertions)]
     crate::debug_e2e::record_menu(before, crate::debug_e2e::menu_snapshot(&menu)?);
     app.set_menu(menu)?;
@@ -81,6 +82,8 @@ pub fn install_menu(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         } else if event.id().as_ref() == "apphub-settings" {
             crate::reopen_main_window(app);
             let _ = app.emit("bento-open-settings", ());
+        } else if crate::window_size::is_menu(event.id().as_ref()) {
+            crate::window_size::handle_menu(app, event.id().as_ref());
         } else if crate::pet::is_menu(event.id().as_ref()) {
             crate::pet::handle_menu(app, event.id().as_ref());
         } else {

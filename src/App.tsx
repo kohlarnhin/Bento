@@ -39,6 +39,7 @@ import { activateAgentTerminal, loadAgentIndex, type AgentArgv, type ProjectAgen
 import { projectLogs } from './lib/useProjectLogs';
 import { recordRender } from './lib/renderMetrics';
 import { DEFAULT_TERMINAL_FONT_SIZE, TERMINAL_THEME } from './lib/terminalAppearance';
+import { windowSizeShortcut } from './lib/windowSize';
 import { agentNeedsAttention, agentsByProject, clampTerminalFontSize, firstOpenedTerminalSlot, nextAttentionTarget, terminalSelectionAfterClose } from './lib/terminalUsability';
 import { filterSidebarProjects, savedSidebarFilter, sidebarNavigation, SIDEBAR_FILTER_KEY } from './lib/sidebarModel';
 import { useProjectGitInfos } from './lib/useGitInfo';
@@ -140,6 +141,7 @@ export function App() {
   }, []);
   const toggleSplit = useCallback(() => terminalControls.current?.toggleSplit(), []);
   const changeFontSize = settings.changeFontSize;
+  const changeWindowSize = settings.changeWindowSize;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('general');
   const permissions = usePermissions(settingsOpen && settingsCategory === 'permissions' && !updater.isModalOpen);
@@ -527,6 +529,16 @@ export function App() {
       const key = event.key.toLowerCase();
       // The file editor has its own ⌘F / ⌘G search.
       if ((key === 'f' || key === 'g') && event.target instanceof Element && event.target.closest('.cm-editor')) return;
+      // ⌃⌘1-3 also sit in the Window menu; switching to the same tier twice is harmless.
+      const sizeTier = windowSizeShortcut(event);
+      if (sizeTier) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.type !== 'keydown') return;
+        captured.add(physicalKey);
+        if (!event.repeat) void changeWindowSize(sizeTier).then(error => { if (error) toast.error(error); });
+        return;
+      }
       const reveal = event.altKey && !event.shiftKey && (event.code === 'KeyR' || key === 'r');
       if (!event.metaKey || event.ctrlKey || (event.altKey && !reveal)) return;
       const focusShortcut = inTerminal && event.shiftKey && key === 'enter';
@@ -601,12 +613,18 @@ export function App() {
       void unlisten.then((stop) => stop());
     };
   }, [openCreate, openSettings, openProjectConfig, handleRevealPath, openQuickSwitcher, openTerminal, openRemoteTerminal, selectHost,
-    selectProject, selectTerminalSlot, changeFontSize, toggleFocusMode, toggleSplit, jumpToAttention]);
+    selectProject, selectTerminalSlot, changeFontSize, changeWindowSize, toggleFocusMode, toggleSplit, jumpToAttention]);
 
   useEffect(() => {
     const unlisten = listen('bento-open-settings', openSettings);
     return () => { void unlisten.then(stop => stop()); };
   }, [openSettings]);
+
+  useEffect(() => {
+    // A Window menu switch that could not resize (for example in full screen).
+    const unlisten = listen<string>('bento-window-size-error', ({ payload }) => toast.error(payload));
+    return () => { void unlisten.then(stop => stop()); };
+  }, []);
 
   // A project folder dropped on the desktop pet: the pet brings Bento forward and hands it over here.
   // Each hand-over is acknowledged (the pet resends until then) and opened once. With another dialog

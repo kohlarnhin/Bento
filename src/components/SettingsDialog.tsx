@@ -1,10 +1,11 @@
-import { useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Bell, Check, Info, PawPrint, ShieldCheck, SlidersHorizontal, SquareTerminal } from 'lucide-react';
 import { PET_LOOK, PET_PASTIMES, readPastimesOff, writePastimesOff } from '../lib/petPastimes';
 import type { SettingsController } from '../hooks/useSettings';
 import type { UpdaterController } from '../hooks/useUpdater';
 import type { Permission, PermissionsController, PermissionStatus } from '../hooks/usePermissions';
 import { DEFAULT_TERMINAL_FONT_SIZE } from '../lib/terminalAppearance';
+import { WINDOW_SIZE_TIERS, describeWindowSizeTier } from '../lib/windowSize';
 import { Badge } from './ui/badge';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -74,6 +75,28 @@ function FeatureRow({ settings, feature, id = feature, label, description, disab
   </SettingsRow>;
 }
 
+function WindowSizeRow({ settings }: { settings: SettingsController }) {
+  const { refreshWindowSize, windowSize } = settings;
+  useEffect(() => { void refreshWindowSize(); }, [refreshWindowSize]);
+  const info = (tier: string) => windowSize?.tiers.find(item => item.tier === tier);
+  const options = WINDOW_SIZE_TIERS.map(({ value, label, shortcut }) => {
+    const detail = describeWindowSizeTier(info(value));
+    return { value, label, title: detail ? `${detail}（${shortcut}）` : shortcut };
+  });
+  const sizes = windowSize?.tiers.filter(item => item.available).map(item => `${item.label} ${item.width}×${item.height}`).join(' · ');
+  return <SettingsRow label={<span id="settings-window-size">窗口大小</span>}
+    description={<>
+      <p id="settings-window-size-help">{sizes ? `当前屏幕：${sizes}` : '按当前屏幕计算'}</p>
+      <p>「最大」不超过屏幕面积的 80%。也可用「窗口」菜单或 ⌃⌘1 / 2 / 3 切换</p>
+    </>}
+    error={settings.windowSizeError && <p role="alert" className="h1-list-note" data-window-size-error>{settings.windowSizeError}</p>}>
+    <SegmentedControl labelledBy="settings-window-size" value={windowSize?.tier ?? 'standard'} options={options}
+      disabled={!windowSize || settings.windowSizeSaving}
+      className="max-w-full shrink-0 [&>button]:flex-none [&>button]:whitespace-nowrap [&>button]:px-3"
+      onChange={value => { void settings.changeWindowSize(value); }} />
+  </SettingsRow>;
+}
+
 function GeneralSettings({ settings }: { settings: SettingsController }) {
   const autostartReason = settings.autostart?.reason;
   return <>
@@ -85,6 +108,7 @@ function GeneralSettings({ settings }: { settings: SettingsController }) {
           className="max-w-full shrink-0 [&>button]:flex-none [&>button]:whitespace-nowrap [&>button]:px-3"
           onChange={value => { void settings.changeAppearance(value); }} />
       </SettingsRow>
+      <WindowSizeRow settings={settings} />
     </SettingsGroup>
 
     <SettingsGroup id="settings-startup-group" title="启动">
@@ -315,7 +339,7 @@ export function SettingsDialog({ settings, updater, permissions, category, onCat
       <div className="flex min-h-0 min-w-0 flex-col">
         <DialogHeader className="shrink-0 pb-5 pl-[clamp(12px,3vw,30px)] pr-14 pt-6">
           <DialogTitle className="text-[23px] leading-8"><span className="sr-only">设置 · </span>{categories[activeIndex].label}</DialogTitle>
-          <DialogDescription className="sr-only">管理外观、启动、终端、通知、桌宠、系统权限和更新设置。</DialogDescription>
+          <DialogDescription className="sr-only">管理外观、窗口大小、启动、终端、通知、桌宠、系统权限和更新设置。</DialogDescription>
         </DialogHeader>
         {categories.map(({ id }) => <div key={id} id={`settings-panel-${id}`} role="tabpanel"
           aria-labelledby={`settings-tab-${id}`} hidden={category !== id} tabIndex={category === id ? 0 : undefined}

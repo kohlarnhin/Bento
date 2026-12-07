@@ -16,6 +16,8 @@ pub const SHOW_PET: &str = "pet.enabled";
 /// Where the pet shows, each on its own: on Bento's top edge, and in the screen corner.
 pub const SHOW_PET_TOP: &str = "pet.top.enabled";
 pub const SHOW_PET_CORNER: &str = "pet.corner.enabled";
+/// Main window size tier, changed only through `window_size::select` so the window follows.
+const WINDOW_SIZE: &str = "window.size";
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -129,6 +131,18 @@ pub fn initialize_appearance(app: &AppHandle) -> Result<(), String> {
 
 pub fn saved_window_theme() -> Option<Theme> {
     read_appearance(&crate::open_project_db().ok()?).ok()?.theme()
+}
+
+/// The saved window size tier; anything unreadable falls back to「标准」.
+pub fn window_size(conn: &Connection) -> Result<crate::window_size::Tier, String> {
+    let saved: Option<String> = conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1", [WINDOW_SIZE], |row| row.get(0),
+    ).optional().map_err(|error| error.to_string())?;
+    Ok(saved.as_deref().and_then(crate::window_size::Tier::parse).unwrap_or_default())
+}
+
+pub fn set_window_size(conn: &Connection, tier: crate::window_size::Tier) -> Result<(), String> {
+    save(conn, WINDOW_SIZE, tier.as_str())
 }
 
 pub fn max_per_project(conn: &Connection) -> Result<u8, String> {
@@ -287,6 +301,24 @@ mod tests {
         assert!(set(&conn, APPEARANCE, json!(true)).is_err());
         save(&conn, APPEARANCE, "invalid").unwrap();
         assert_eq!(read_appearance(&conn).unwrap(), Appearance::System);
+    }
+
+    #[test]
+    fn window_size_defaults_to_standard_and_round_trips_each_tier() {
+        use crate::window_size::Tier;
+        let conn = Connection::open_in_memory().unwrap();
+        crate::init_db(&conn).unwrap();
+        let before = serde_json::to_value(read(&conn).unwrap()).unwrap();
+        assert_eq!(window_size(&conn).unwrap(), Tier::Standard);
+        for tier in Tier::ALL {
+            set_window_size(&conn, tier).unwrap();
+            assert_eq!(window_size(&conn).unwrap(), tier);
+        }
+        // Only window_size::select may change it, so the window always follows the setting.
+        assert!(set(&conn, WINDOW_SIZE, json!("large")).is_err());
+        save(&conn, WINDOW_SIZE, "huge").unwrap();
+        assert_eq!(window_size(&conn).unwrap(), Tier::Standard);
+        assert_eq!(serde_json::to_value(read(&conn).unwrap()).unwrap(), before);
     }
 
     #[test]

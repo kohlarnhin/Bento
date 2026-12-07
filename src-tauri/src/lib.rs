@@ -23,6 +23,7 @@ mod tray;
 mod pet;
 mod git;
 mod settings;
+mod window_size;
 mod permissions;
 mod snippets;
 mod sidebar;
@@ -689,6 +690,7 @@ pub fn run() {
         .manage(pet::PetState::default())
         .manage(terminal_notifications::PendingNotification::default())
         .manage(remote::RemoteState::default())
+        .manage(window_size::WindowSizeMenu::default())
         .setup(|app| {
             app.manage(terminal::TerminalManager::for_app(app.handle().clone()));
             terminal_notifications::install(app.handle());
@@ -782,6 +784,8 @@ pub fn run() {
         open_config_file,
         settings::get_settings,
         settings::set_setting,
+        window_size::get_window_size,
+        window_size::set_window_size,
         permissions::permissions_status,
         permissions::permission_request,
         permissions::permission_recheck,
@@ -882,31 +886,8 @@ pub fn run() {
 
 fn show_initial_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let size_and_center = || -> tauri::Result<()> {
-            if let Some(monitor) = window.current_monitor().ok().flatten() {
-                let area = monitor.work_area();
-                let scale = monitor.scale_factor();
-                let width = (f64::from(area.size.width) / scale * 0.75)
-                    .max(850.0)
-                    .min(f64::from(area.size.width) / scale)
-                    .round();
-                let height = (f64::from(area.size.height) / scale * 0.80)
-                    .max(600.0)
-                    .min(f64::from(area.size.height) / scale)
-                    .round();
-                window.set_size(tauri::LogicalSize::new(width, height))?;
-                // Native size changes are queued; outer_size can still report the old size here.
-                window.set_position(tauri::PhysicalPosition::new(
-                    area.position.x + ((f64::from(area.size.width) - width * scale) / 2.0).round() as i32,
-                    area.position.y + ((f64::from(area.size.height) - height * scale) / 2.0).round() as i32,
-                ))?;
-            } else {
-                window.set_size(tauri::LogicalSize::new(1440.0, 900.0))?;
-                window.center()?;
-            }
-            Ok(())
-        };
-        if let Err(error) = size_and_center() {
+        // The saved「窗口大小」tier, recomputed for this screen (standard: 75% wide, 80% tall).
+        if let Err(error) = window_size::apply_saved(&window) {
             eprintln!("Bento initial window size: {error}");
         }
         // Size/monitor failures must never strand a hidden window.
