@@ -287,3 +287,51 @@ export interface DashboardSnapshot {
   conflicts: DashboardConflict[];
   lastRun: DashboardRun | null;
 }
+
+export type SshAuthMethod = 'auto' | 'key' | 'password';
+export interface SshHost {
+  id: string;
+  name: string;
+  address: string;
+  port: number;
+  username: string;
+  auth: SshAuthMethod;
+  keyPath?: string | null;
+  configAlias?: string | null;
+  group?: string | null;
+}
+export interface SshHostDraft {
+  name: string;
+  address: string;
+  port: number | null;
+  username: string;
+  auth: SshAuthMethod;
+  keyPath: string | null;
+  configAlias: string | null;
+  group: string | null;
+}
+export interface SshImportCandidate {
+  alias: string;
+  hostName: string;
+  port: number | null;
+  user: string | null;
+  identityFile: string | null;
+  proxy: boolean;
+  exists: boolean;
+}
+export type SftpPrompt =
+  | { kind: 'hostKey'; host: string; keyType: string; fingerprint: string }
+  | { kind: 'password'; message: string | null }
+  | { kind: 'passphrase'; keyPath: string; message: string | null };
+export interface SftpConnectResponse { home: string | null; prompt: SftpPrompt | null }
+export interface SftpEntry {
+  name: string;
+  path: string;
+  kind: 'dir' | 'file' | 'link' | 'other';
+  link: boolean;
+  size: number | null;
+  modified: number | null;
+  permissions: number | null;
+}
+export interface SftpListing { path: string; entries: SftpEntry[] }
+export interface SftpTransferProgress { transferId: string; hostId: string; done: number; total: number | null }

@@ -29,6 +29,7 @@ mod sidebar;
 mod autostart;
 mod traffic_lights;
 mod artifacts;
+mod remote;
 use lifecycle::ProcessMap;
 use projects::{PortConflictCheck, ProjectDraft, ProjectDirInspection};
 #[cfg(debug_assertions)]
@@ -270,6 +271,7 @@ pub fn init_db(conn: &Connection) -> Result<(), rusqlite::Error> {
     projects::migrate_service_keys(&transaction)?;
     dashboard::migrate(&transaction)?;
     snippets::create_table(&transaction)?;
+    remote::hosts::create_table(&transaction)?;
     transaction.commit()
 }
 
@@ -686,6 +688,7 @@ pub fn run() {
         .manage(tray::TrayState::default())
         .manage(pet::PetState::default())
         .manage(terminal_notifications::PendingNotification::default())
+        .manage(remote::RemoteState::default())
         .setup(|app| {
             app.manage(terminal::TerminalManager::for_app(app.handle().clone()));
             terminal_notifications::install(app.handle());
@@ -826,6 +829,20 @@ pub fn run() {
         terminal::terminal_resize,
         git::git_info,
         git::dashboard_git,
+        remote::remote_hosts_list,
+        remote::remote_host_save,
+        remote::remote_host_delete,
+        remote::remote_ssh_config_hosts,
+        remote::remote_hosts_import,
+        remote::sftp_connect,
+        remote::sftp_disconnect,
+        remote::sftp_list,
+        remote::sftp_mkdir,
+        remote::sftp_rename,
+        remote::sftp_remove,
+        remote::sftp_download,
+        remote::sftp_upload,
+        remote::sftp_cancel,
         #[cfg(debug_assertions)]
         debug_e2e::e2e_report,
         #[cfg(debug_assertions)]
@@ -907,6 +924,7 @@ fn handle_run_event(app: &AppHandle, event: tauri::RunEvent) {
                 .collect();
             lifecycle::shutdown(&app.state::<ProcessMap>(), terminal_roots);
             app.state::<terminal::TerminalManager>().kill_all();
+            remote::shutdown(app);
         },
         _ => {}
     }

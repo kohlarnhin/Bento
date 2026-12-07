@@ -197,6 +197,8 @@ function receiveOpened(session: TerminalSessionInfo) {
   const sameSession = current?.sessionId === session.sessionId;
   if (!sameSession) entry?.title.reset();
   if (entry) entry.expectedSessionId = session.sessionId;
+  // A remote (ssh) terminal stays listed after its program exits; stop sending it input.
+  if (entry && sameSession && entry.sessionId === session.sessionId && !session.alive) entry.alive = false;
   const attention = session.attention;
   publish({ ...session, ...mergeAgentSnapshot(session),
     title: sameSession ? current?.title ?? session.title : session.title,

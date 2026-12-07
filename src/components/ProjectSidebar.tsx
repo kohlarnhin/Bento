@@ -1,8 +1,9 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react';
-import { ArrowDownToLine, Check, ChevronRight, FolderOpen, FolderPlus, GripVertical, ListFilter, MoreHorizontal, Pencil, Pin, Plus, RefreshCw, Search, Settings, Square, Trash2, X } from 'lucide-react';
+import { ArrowDownToLine, Check, ChevronRight, FileInput, FolderOpen, FolderPlus, GripVertical, ListFilter, MoreHorizontal, Pencil, Pin, Plus, RefreshCw, Search, Server, Settings, Square, SquareTerminal, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
-import type { PortConflict, ProjectConfig, ProjectGroup, ProjectSelection, ProjectStatus, Snippet, TerminalCompletion } from '../types';
+import type { PortConflict, ProjectConfig, ProjectGroup, ProjectSelection, ProjectStatus, Snippet, SshHost, TerminalCompletion } from '../types';
+import { hostSections, hostTarget, remoteTerminalId } from '../lib/remoteHosts';
 import { moveProjectOrder, sidebarSections, type SidebarFilter, type SidebarSection } from '../lib/sidebarModel';
 import { getProjectTerminalSlots, getTerminalSnapshot, subscribeTerminals } from '../lib/terminalRegistry';
 import { agentMinutesSince, agentNames, agentStateLabels, terminalDisplayNumber, type ProjectAgent } from '../lib/terminalUsability';
@@ -62,7 +63,14 @@ interface Props {
   availableVersion?: string;
   onCheckUpdates: () => void;
   onOpenSettings: () => void;
+  hosts: SshHost[];
+  selectedHostId: string | null;
+  onSelectHost: (hostId: string) => void;
+  onHostAction: (action: RemoteHostAction, host: SshHost) => void;
+  onAddHost: (source: 'form' | 'import') => void;
 }
+
+export type RemoteHostAction = 'terminal' | 'files' | 'edit' | 'delete';
 
 interface ProjectDrag {
   id: string;
@@ -86,6 +94,7 @@ interface ProjectDrag {
 }
 
 const ARCHIVED_COLLAPSED_KEY = 'bento.sidebar.archivedCollapsed';
+const REMOTE_COLLAPSED_KEY = 'bento.sidebar.remoteCollapsed';
 
 function GroupHeadingMarker({ expanded }: { expanded: boolean }) {
   return <ChevronRight aria-hidden="true"
@@ -104,11 +113,17 @@ function ProjectRowStatus({ projectId, status, conflict, attention, completion }
     tone={conflict ? 'error' : status} />;
 }
 
-export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive, folderDropName, groups: projectGroups, filter, onFilterChange, attentionProjects, projectAgents, completions, snippets, onRunSnippet, onQuickSwitch, onUpdateGroup, onReorderGroups, onGroupAction, onProjectFlags, visibleProjects, searchQuery, searchInputRef, onSearchChange, onReorder, reordering, statuses, conflicts, selection, maxPerProject, loading, projectsLoaded, onSelectProject, onCreateTerminal, onOpenProjectLogs, onDeleteProject, onRefresh, onCreate, managedCount, onStopAll, currentVersion, availableVersion, onCheckUpdates, onOpenSettings }: Props) {
+export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive, folderDropName, groups: projectGroups, filter, onFilterChange, attentionProjects, projectAgents, completions, snippets, onRunSnippet, onQuickSwitch, onUpdateGroup, onReorderGroups, onGroupAction, onProjectFlags, visibleProjects, searchQuery, searchInputRef, onSearchChange, onReorder, reordering, statuses, conflicts, selection, maxPerProject, loading, projectsLoaded, onSelectProject, onCreateTerminal, onOpenProjectLogs, onDeleteProject, onRefresh, onCreate, managedCount, onStopAll, currentVersion, availableVersion, onCheckUpdates, onOpenSettings, hosts, selectedHostId, onSelectHost, onHostAction, onAddHost }: Props) {
   recordRender('projectSidebar');
   const [archivedCollapsed, setArchivedCollapsed] = useState(() => {
     try { return JSON.parse(localStorage.getItem(ARCHIVED_COLLAPSED_KEY) ?? 'true') !== false; } catch { return true; }
   });
+  const [remoteCollapsed, setRemoteCollapsed] = useState(() => {
+    try { return localStorage.getItem(REMOTE_COLLAPSED_KEY) === 'true'; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(REMOTE_COLLAPSED_KEY, String(remoteCollapsed)); } catch { /* In-memory fallback. */ }
+  }, [remoteCollapsed]);
   const [temporaryCollapsed, setTemporaryCollapsed] = useState(new Set<string>());
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [searchFocused, setSearchFocused] = useState(false);
@@ -435,6 +450,82 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
       </div>}
     </div>;
   };
+  const hostMenu = (host: SshHost, x: number, y: number) => {
+    closeRowMenu();
+    setMenu({ x, y, items: [
+      { label: '打开终端', icon: <SquareTerminal />, onSelect: () => onHostAction('terminal', host) },
+      { label: '文件管理', icon: <FolderOpen />, onSelect: () => onHostAction('files', host) },
+      { label: '编辑…', icon: <Pencil />, onSelect: () => onHostAction('edit', host) },
+      { label: '删除…', icon: <Trash2 />, destructive: true, separatorBefore: true, onSelect: () => onHostAction('delete', host) },
+    ] });
+  };
+  const addHostMenu = (button: HTMLElement) => {
+    closeRowMenu();
+    const rect = button.getBoundingClientRect();
+    setMenu({ x: rect.left, y: rect.bottom + 4, items: [
+      { label: '添加主机…', icon: <Plus />, onSelect: () => onAddHost('form') },
+      { label: '从 ~/.ssh/config 导入…', icon: <FileInput />, onSelect: () => onAddHost('import') },
+    ] });
+  };
+  const remoteSections = hostSections(hosts, searchQuery);
+  const showRemote = filter === 'all' && (!searching || remoteSections.length > 0);
+  const remoteOpen = searching || !remoteCollapsed;
+  const renderHost = (host: SshHost) => {
+    const terminalId = remoteTerminalId(host.id);
+    const connected = Object.values(terminals).filter(terminal => terminal.projectId === terminalId && terminal.alive).length;
+    const selected = selectedHostId === host.id;
+    const target = hostTarget(host);
+    return <div key={host.id} className="flex flex-col" data-remote-host-row={host.id}>
+      <div className="sidebar-project-item sidebar-project-surface relative flex items-center" data-selected={selected || undefined}
+        onContextMenu={event => { event.preventDefault(); hostMenu(host, event.clientX, event.clientY); }}>
+        <button className="sidebar-project-row flex min-w-0 flex-1 items-center rounded-[inherit] text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+          aria-current={selected ? 'page' : undefined} aria-haspopup="menu" title={`${host.name}\n${target}`}
+          onClick={() => onSelectHost(host.id)}
+          onKeyDown={event => {
+            if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+            event.preventDefault();
+            const { left, bottom } = event.currentTarget.getBoundingClientRect();
+            hostMenu(host, left, bottom);
+          }}>
+          <span className="project-avatar grid shrink-0 place-items-center" aria-hidden="true"><Server className="sidebar-remote-icon size-3.5" /></span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate">{host.name}</span>
+            {target !== host.name && <span className="sidebar-remote-target truncate">{target}</span>}
+          </span>
+          {connected > 0 && <StatusDot tone="running" title={`${connected} 个 SSH 连接`} aria-label={`${connected} 个 SSH 连接`} />}
+        </button>
+      </div>
+    </div>;
+  };
+  const remoteSection = showRemote && <div className="sidebar-group min-w-0" data-sidebar-bucket="remote">
+    <div data-group-heading className="sidebar-group-heading flex min-w-0 items-center">
+      <button className="sidebar-group-toggle flex min-w-0 flex-1 items-center gap-1.5 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+        aria-expanded={remoteOpen} aria-controls="sidebar-section-remote" disabled={searching} data-group-toggle="remote"
+        onClick={() => setRemoteCollapsed(previous => !previous)}>
+        <span className="truncate">远程主机</span>
+        <span className="sidebar-group-count">{hosts.length}</span>
+        <GroupHeadingMarker expanded={remoteOpen} />
+      </button>
+      <div className="sidebar-group-actions flex items-center" data-disclosure>
+        <ActionTooltip label="添加远程主机"><Button variant="ghost" size="icon-sm" className="sidebar-heading-action size-[18px]" aria-label="添加远程主机"
+          aria-haspopup="menu" data-add-remote-host onClick={event => addHostMenu(event.currentTarget)}><Plus className="size-3.5" /></Button></ActionTooltip>
+      </div>
+    </div>
+    {remoteOpen && <div id="sidebar-section-remote" className="sidebar-project-list">
+      {remoteSections.map(section => <Fragment key={section.group ?? ''}>
+        {section.group && <p className="sidebar-remote-subgroup truncate" title={section.group}>{section.group}</p>}
+        {section.hosts.map(renderHost)}
+      </Fragment>)}
+      {!hosts.length && <div className="sidebar-remote-empty" data-remote-empty>
+        <p>通过 SSH 打开服务器终端，浏览、上传和下载文件。</p>
+        <div className="mt-2 flex gap-1.5">
+          <Button size="sm" className="h-7 gap-1 px-2.5 text-[11px]" onClick={() => onAddHost('form')} data-add-first-host><Plus className="!size-3.5" />添加主机</Button>
+          <Button size="sm" variant="outline" className="h-7 px-2.5 text-[11px]" onClick={() => onAddHost('import')} data-import-hosts>从 SSH 配置导入</Button>
+        </div>
+      </div>}
+    </div>}
+  </div>;
+
   const sidebarActions = (button: HTMLButtonElement) => {
     closeRowMenu();
     const rect = button.getBoundingClientRect();
@@ -504,6 +595,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
         {filtering && !visibleProjects.length && <p role="status" className="h1-group mt-2 break-all px-3 py-5 text-xs leading-relaxed text-muted-foreground" data-project-search-empty>{searching ? `没有匹配「${searchQuery.trim()}」的项目` : filter === 'running' ? '没有运行中的项目' : filter === 'pinned' ? '没有置顶项目' : '没有符合筛选条件的项目'}</p>}
         {sections.map(renderSection)}
         </>}
+        {remoteSection}
       </nav>
     </SidebarScrollArea>
     <footer className="sidebar-footer" data-update-footer data-managed-footer={managedCount > 0 || undefined}>

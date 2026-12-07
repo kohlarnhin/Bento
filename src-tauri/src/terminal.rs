@@ -233,6 +233,11 @@ struct Session {
     project_dir: PathBuf,
     metadata: Arc<Mutex<ShellMetadata>>,
     agent_link: Arc<Mutex<agent_sessions::AgentLink>>,
+    /// Remote (ssh) terminals stay listed after their program exits, so the reason a connection
+    /// ended remains readable and the tab can reconnect in place.
+    keep_on_exit: bool,
+    /// The program has exited and its process group was cleaned up; never signal its pid again.
+    reaped: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -307,10 +312,27 @@ impl Session {
 
     fn terminate(&self) {
         self.attention.remove(&self.key, &self.session_id);
+        if self.reaped.load(Ordering::Acquire) {
+            lock(&self.master).take();
+            return;
+        }
         // An interactive foreground job can have its own process group.
         let foreground = lock(&self.master)
             .as_ref()
             .and_then(|pty| pty.process_group_leader());
+        self.signal_groups(libc::SIGHUP, foreground);
+        let state = lock(&self.state.0);
+        let _ = self
+            .state
+            .1
+            .wait_timeout_while(state, Duration::from_secs(1), |s| s.alive)
+            .unwrap_or_else(|err| err.into_inner());
+        // Also clean up jobs which outlived the shell. ESRCH is harmless.
+        self.signal_groups(libc::SIGKILL, foreground);
+        lock(&self.master).take();
+    }
+
+    fn signal_groups(&self, sig: libc::c_int, foreground: Option<libc::pid_t>) {
         let signal = |sig| {
             if let Some(pid) = self.pid {
                 unsafe {
@@ -325,16 +347,7 @@ impl Session {
                 let _ = lock(&self.killer).kill();
             }
         };
-        signal(libc::SIGHUP);
-        let state = lock(&self.state.0);
-        let _ = self
-            .state
-            .1
-            .wait_timeout_while(state, Duration::from_secs(1), |s| s.alive)
-            .unwrap_or_else(|err| err.into_inner());
-        // Also clean up jobs which outlived the shell. ESRCH is harmless.
-        signal(libc::SIGKILL);
-        lock(&self.master).take();
+        signal(sig);
     }
 
     fn idle(&self) -> bool {
@@ -546,7 +559,7 @@ impl TerminalManager {
     fn open_locked(&self, project_id: &str, slot: u8, cwd: &Path, cols: u16, rows: u16, restart: bool, env: &[crate::projects::EnvVar]) -> Result<OpenResult, String> {
         validate_slot(slot)?;
         let existing = self.get(project_id, slot)?;
-        if !lock(&existing.state.0).alive {
+        if !lock(&existing.state.0).alive && !existing.keep_on_exit {
             return Err("该终端已关闭".into());
         }
         if !restart {
@@ -608,7 +621,16 @@ impl TerminalManager {
             .master
             .take_writer()
             .map_err(|err| format!("写入终端失败：{err}"))?;
-        let command = terminal_shell::command(self.integration.as_deref(), cwd, env);
+        let remote = crate::remote::terminal_launch(project_id).transpose()?;
+        let keep_on_exit = remote.is_some();
+        let command = match remote {
+            Some((_, mut command)) => {
+                command.cwd(cwd);
+                configure_environment(&mut command);
+                command
+            }
+            None => terminal_shell::command(self.integration.as_deref(), cwd, env),
+        };
         let child = pair
             .slave
             .spawn_command(command)
@@ -638,6 +660,8 @@ impl TerminalManager {
             project_dir: cwd.to_owned(),
             metadata: Arc::new(Mutex::new(ShellMetadata::default())),
             agent_link: Arc::new(Mutex::new(agent_sessions::AgentLink::default())),
+            keep_on_exit,
+            reaped: Arc::new(AtomicBool::new(false)),
         };
         let master = Arc::downgrade(&session.master);
         let probe = Probe::new(move || {
@@ -672,6 +696,19 @@ impl TerminalManager {
                     session_id: waiter_session.session_id.clone(),
                     exit_code,
                 });
+                if waiter_session.keep_on_exit {
+                    // Clean up what the program left behind now; the tab itself stays open.
+                    waiter_session.signal_groups(libc::SIGKILL, None);
+                    waiter_session.reaped.store(true, Ordering::Release);
+                    let _mutation = lock(&manager.mutation);
+                    let current = lock(&manager.sessions).get(&waiter_session.key)
+                        .is_some_and(|session| session.session_id == waiter_session.session_id);
+                    if current {
+                        lock(&waiter_session.master).take();
+                        (manager.opened)(waiter_session.info());
+                    }
+                    return;
+                }
                 // Notify a concurrent terminate() before waiting for its mutation lock.
                 let _mutation = lock(&manager.mutation);
                 manager.remove_matching(|session| session.session_id == waiter_session.session_id);
@@ -967,13 +1004,18 @@ impl TerminalManager {
         }
     }
 
+    /// Closes the terminals of deleted projects. Remote host terminals are closed with their host.
     pub fn retain_projects(&self, ids: &HashSet<String>) {
         let _mutation = lock(&self.mutation);
-        self.remove_matching(|session| !ids.contains(&session.key.project_id));
+        self.remove_matching(|session| !ids.contains(&session.key.project_id)
+            && !session.key.project_id.starts_with(crate::remote::TERMINAL_PREFIX));
     }
 
     pub fn kill_all(&self) {
-        self.retain_projects(&HashSet::new());
+        {
+            let _mutation = lock(&self.mutation);
+            self.remove_matching(|_| true);
+        }
         self.attention.shutdown();
     }
 
@@ -1046,6 +1088,16 @@ pub(crate) fn configure_environment(command: &mut CommandBuilder) {
     }
 }
 
+/// Where a terminal opens and which environment it gets: a project's directory and variables, or
+/// the home directory for a remote host (whose terminal runs ssh, see `spawn`).
+fn launch_context(project_id: &str) -> Result<(PathBuf, Vec<crate::projects::EnvVar>), String> {
+    if let Some(launch) = crate::remote::terminal_launch(project_id) {
+        return launch.map(|(cwd, _)| (cwd, Vec::new()));
+    }
+    let project = project_config(project_id)?;
+    Ok((PathBuf::from(crate::expand_tilde(&project.path)), project.env))
+}
+
 fn project_config(project_id: &str) -> Result<crate::ProjectConfig, String> {
     let project = crate::get_projects_sync()?
         .projects
@@ -1067,8 +1119,7 @@ pub async fn terminal_open(
 ) -> Result<OpenResult, String> {
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let project = project_config(&project_id)?;
-        let path = crate::expand_tilde(&project.path);
+        let (path, env) = launch_context(&project_id)?;
         let _mutation = lock(&manager.mutation);
         if let Some(id) = &session_id {
             if manager.get(&project_id, slot)?.session_id != *id {
@@ -1078,11 +1129,11 @@ pub async fn terminal_open(
         manager.open_locked(
             &project_id,
             slot,
-            Path::new(&path),
+            &path,
             cols,
             rows,
             false,
-            &project.env,
+            &env,
         )
     })
     .await
@@ -1100,8 +1151,7 @@ pub async fn terminal_restart(
 ) -> Result<OpenResult, String> {
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let project = project_config(&project_id)?;
-        let path = crate::expand_tilde(&project.path);
+        let (path, env) = launch_context(&project_id)?;
         let _mutation = lock(&manager.mutation);
         if let Some(id) = &session_id {
             if manager.get(&project_id, slot)?.session_id != *id {
@@ -1111,11 +1161,11 @@ pub async fn terminal_restart(
         manager.open_locked(
             &project_id,
             slot,
-            Path::new(&path),
+            &path,
             cols,
             rows,
             true,
-            &project.env,
+            &env,
         )
     })
     .await
@@ -1128,8 +1178,8 @@ pub async fn terminal_create(
 ) -> Result<OpenResult, String> {
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let project = project_config(&project_id)?;
-        manager.create(&project_id, Path::new(&crate::expand_tilde(&project.path)), cols, rows, &project.env)
+        let (path, env) = launch_context(&project_id)?;
+        manager.create(&project_id, &path, cols, rows, &env)
     }).await.map_err(|err| format!("新建终端失败：{err}"))?
 }
 
@@ -1173,8 +1223,8 @@ pub async fn terminal_run(
 ) -> Result<RunResult, String> {
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let project = project_config(&project_id)?;
-        manager.run(&project_id, slot, Path::new(&crate::expand_tilde(&project.path)), command, &project.env, current_only.unwrap_or(false))
+        let (path, env) = launch_context(&project_id)?;
+        manager.run(&project_id, slot, &path, command, &env, current_only.unwrap_or(false))
     })
         .await
         .map_err(|err| format!("运行命令失败：{err}"))?

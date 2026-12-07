@@ -25,6 +25,10 @@ import { useButtonPressMotion } from './hooks/useButtonPressMotion';
 import { SettingsDialog, type SettingsCategory } from './components/SettingsDialog';
 import { QuickSwitcher } from './components/QuickSwitcher';
 import { GroupDialog } from './components/GroupDialog';
+import { RemoteHostView, type RemoteView } from './components/RemoteHostView';
+import { RemoteHostDeleteDialog, RemoteHostDialog, RemoteImportDialog } from './components/RemoteHostDialogs';
+import type { RemoteHostAction } from './components/ProjectSidebar';
+import { isRemoteTerminal, REMOTE_TERMINAL_PREFIX, remoteTerminalId } from './lib/remoteHosts';
 import Button from './components/ui/button';
 import { Toaster } from './components/ui/sonner';
 import { MotionPresence } from './components/ui/motion-presence';
@@ -52,6 +56,7 @@ import {
   TerminalCompletion,
   Snippet,
   SnippetChange,
+  SshHost,
 } from './types';
 import './components/terminal.css';
 
@@ -139,6 +144,21 @@ export function App() {
   const permissions = usePermissions(settingsOpen && settingsCategory === 'permissions' && !updater.isModalOpen);
   const terminals = useSyncExternalStore(subscribeTerminals, getTerminalSnapshot);
   const terminalCount = Object.values(terminals).filter(terminal => terminal.alive).length;
+  // Remote hosts: the main panel shows a host instead of a project while `remote` is set.
+  const [hosts, setHosts] = useState<SshHost[]>([]);
+  const [remote, setRemote] = useState<{ hostId: string; view: RemoteView } | null>(null);
+  const [remoteSlots, setRemoteSlots] = useState<Record<string, number>>({});
+  const [hostForm, setHostForm] = useState<{ host?: SshHost } | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [deleteHost, setDeleteHost] = useState<SshHost | null>(null);
+  const remoteHost = remote ? hosts.find(host => host.id === remote.hostId) : undefined;
+  const remoteHostSlots = remoteHost ? getProjectTerminalSlots(remoteTerminalId(remoteHost.id), terminals) : [];
+  const remoteSlot = remoteHost ? (remoteHostSlots.includes(remoteSlots[remoteHost.id]) ? remoteSlots[remoteHost.id] : remoteHostSlots[0]) : undefined;
+  const loadHosts = useCallback(async () => {
+    try { setHosts(await invoke<SshHost[]>('remote_hosts_list')); }
+    catch (error) { toast.error(`读取远程主机失败：${error}`); }
+  }, []);
+  useEffect(() => { void loadHosts(); }, [loadHosts]);
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
   const [groups, setGroups] = useState<ProjectGroup[]>([]);
   const [snippets, setSnippets] = useState<Record<string, Snippet[]>>({});
@@ -211,9 +231,11 @@ export function App() {
     activeSlots: Record<string, number>;
   }>({ selection: null, activeSlots: {} });
   const setSelection = useCallback((selection: ProjectSelection) => {
+    setRemote(null);
     setProjectNavigation(previous => ({ ...previous, selection }));
   }, []);
   const selectTerminalSlot = useCallback((projectId: string, slot: number) => {
+    setRemote(null);
     setProjectNavigation(previous => ({
       selection: { projectId, view: 'terminal' },
       activeSlots: { ...previous.activeSlots, [projectId]: slot },
@@ -252,8 +274,10 @@ export function App() {
     setFocusedTerminal(previous => previous?.projectId === projectId && previous.slot === slot && previous.left === left &&
       previous.right === right ? previous : { projectId, slot, left, right });
   }, []);
-  const watchedProjectId = selection?.view === 'terminal' && !quickOpen ? selection.projectId : null;
-  const watchedLeft = watchedProjectId ? activeSlots[watchedProjectId] ?? 1 : null;
+  const watchedProjectId = quickOpen ? null : remoteHost
+    ? remote?.view === 'terminal' && remoteSlot !== undefined ? remoteTerminalId(remoteHost.id) : null
+    : selection?.view === 'terminal' ? selection.projectId : null;
+  const watchedLeft = watchedProjectId ? (remoteHost ? remoteSlot ?? 1 : activeSlots[watchedProjectId] ?? 1) : null;
   const focusedPane = watchedProjectId && focusedTerminal?.projectId === watchedProjectId &&
     focusedTerminal.left === watchedLeft ? focusedTerminal : undefined;
   const watchedSlot = focusedPane?.slot ?? watchedLeft;
@@ -297,14 +321,22 @@ export function App() {
   const shortcutProjects = useMemo(() => visibleProjects.filter(project => !project.archived), [visibleProjects]);
   const selectedProject = projects.find(project => project.id === selection?.projectId);
   const currentNavigation = {
-    projects: shortcutProjects, project: selectedProject, view: selection?.view || 'overview', selection, activeSlots,
+    projects: shortcutProjects, project: remoteHost ? undefined : selectedProject,
+    view: remoteHost ? 'overview' : selection?.view || 'overview', selection, activeSlots,
     terminal: watchedProjectId && watchedSlot ? { projectId: watchedProjectId, slot: watchedSlot } : undefined,
+    remote: remoteHost && remote ? { hostId: remoteHost.id, view: remote.view } : undefined,
   };
   const navigation = useRef(currentNavigation);
   navigation.current = currentNavigation;
   const jumpToAttention = useCallback(() => {
     const target = nextAttentionTarget(Object.values(getTerminalSnapshot()), navigation.current.terminal);
     if (!target) { toast('没有等待处理的终端'); return; }
+    if (isRemoteTerminal(target.projectId)) {
+      const hostId = target.projectId.slice(REMOTE_TERMINAL_PREFIX.length);
+      setRemoteSlots(previous => ({ ...previous, [hostId]: target.slot }));
+      setRemote({ hostId, view: 'terminal' });
+      return;
+    }
     if (!navigation.current.projects.some(project => project.id === target.projectId)) {
       setSearchQuery('');
       setFilter('all');
@@ -320,10 +352,12 @@ export function App() {
   const managedProjects = projects.filter(project => runtimes[project.id]?.isManaged);
   const externalRequest = useRef(false);
   const dialogOpen = useRef(false);
-  dialogOpen.current = !!(projectForm || deleteProject || activeLogProject || externalStop || stopAllOpen || settingsOpen || quickOpen || groupForm || externalRequest.current || updater.isModalOpen);
+  dialogOpen.current = !!(projectForm || deleteProject || activeLogProject || externalStop || stopAllOpen || settingsOpen || quickOpen || groupForm
+    || hostForm || importOpen || deleteHost || externalRequest.current || updater.isModalOpen);
   useEffect(() => {
     const unlisten = listen('bento-close-shortcut', () => {
-      if (navigation.current.view !== 'terminal') {
+      const remoteView = navigation.current.remote?.view;
+      if (remoteView ? remoteView !== 'terminal' : navigation.current.view !== 'terminal') {
         void getCurrentWindow().hide().catch(error => toast.error(String(error)));
       } else if (!dialogOpen.current && !document.querySelector('[role="dialog"][data-state="open"]')) {
         closeActiveTab.current?.();
@@ -391,6 +425,41 @@ export function App() {
       creatingTerminals.current.delete(projectId);
     }
   }, [selectTerminalSlot]);
+
+  const openRemoteTerminal = useCallback(async (hostId: string) => {
+    const id = remoteTerminalId(hostId);
+    if (dialogOpen.current || creatingTerminals.current.has(id)) return;
+    creatingTerminals.current.add(id);
+    try {
+      const slot = await createTerminal(id);
+      setActiveLogProject(null);
+      setRemoteSlots(previous => ({ ...previous, [hostId]: slot }));
+      setRemote({ hostId, view: 'terminal' });
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      creatingTerminals.current.delete(id);
+    }
+  }, []);
+  const selectHost = useCallback((hostId: string) => {
+    setActiveLogProject(null);
+    const slots = getProjectTerminalSlots(remoteTerminalId(hostId));
+    if (slots.length) setRemote({ hostId, view: 'terminal' });
+    else void openRemoteTerminal(hostId);
+  }, [openRemoteTerminal]);
+  const hostAction = useCallback((action: RemoteHostAction, host: SshHost) => {
+    if (dialogOpen.current) return;
+    if (action === 'terminal') void openRemoteTerminal(host.id);
+    else if (action === 'files') { setActiveLogProject(null); setRemote({ hostId: host.id, view: 'files' }); }
+    else if (action === 'edit') { dialogOpen.current = true; setHostForm({ host }); }
+    else { dialogOpen.current = true; setDeleteHost(host); }
+  }, [openRemoteTerminal]);
+  const addHost = useCallback((source: 'form' | 'import') => {
+    if (dialogOpen.current) return;
+    dialogOpen.current = true;
+    if (source === 'form') setHostForm({});
+    else setImportOpen(true);
+  }, []);
 
   const openAgent = useCallback(async (projectId: string, argv: AgentArgv) => {
     if (dialogOpen.current || creatingTerminals.current.has(projectId)) return;
@@ -487,8 +556,11 @@ export function App() {
         const direction = event.code === 'BracketLeft' ? -1 : 1;
         selectTerminalSlot(projectId, slots[(index + direction + slots.length) % slots.length]);
       } else if (key === 't') {
+        const remoteHostId = navigation.current.remote?.hostId;
         const projectId = navigation.current.selection?.projectId;
-        if (projectId && !event.repeat) void openTerminal(projectId);
+        if (event.repeat) return;
+        if (remoteHostId) void openRemoteTerminal(remoteHostId);
+        else if (projectId) void openTerminal(projectId);
       } else if (key === ',') {
         if (project && navigation.current.view === 'overview') openProjectConfig(project);
         else openSettings();
@@ -516,7 +588,7 @@ export function App() {
       sidebarDragPaths = [];
       void unlisten.then((stop) => stop());
     };
-  }, [openCreate, openSettings, openProjectConfig, handleRevealPath, openQuickSwitcher, openTerminal,
+  }, [openCreate, openSettings, openProjectConfig, handleRevealPath, openQuickSwitcher, openTerminal, openRemoteTerminal,
     selectProject, selectTerminalSlot, changeFontSize, toggleFocusMode, toggleSplit, jumpToAttention]);
 
   useEffect(() => {
@@ -865,7 +937,7 @@ export function App() {
             onProjectFlags={setProjectFlags}
             statuses={projectStatuses}
             conflicts={conflicts}
-            selection={selection}
+            selection={remoteHost ? null : selection}
             maxPerProject={settings.maxPerProject}
             loading={loading}
             projectsLoaded={projectsLoaded}
@@ -881,14 +953,29 @@ export function App() {
             availableVersion={updater.update?.version}
             onCheckUpdates={updater.checkNow}
             onOpenSettings={openSettings}
+            hosts={hosts}
+            selectedHostId={remoteHost?.id ?? null}
+            onSelectHost={selectHost}
+            onHostAction={hostAction}
+            onAddHost={addHost}
           />
           <ProjectFocusRail projects={projects} groups={groups} active={focusActive} statuses={projectStatuses}
             selectedId={selectedProject?.id} onSelect={selectProject} onOpenSettings={openSettings} />
         </div>
 
         <main className="h1-main flex min-h-0 min-w-0 flex-col">
-          {!selectedProject && <div data-tauri-drag-region className="h-10 shrink-0" aria-hidden="true" />}
-          {projects.length === 0 ? (
+          {!selectedProject && !remoteHost && <div data-tauri-drag-region className="h-10 shrink-0" aria-hidden="true" />}
+          {remoteHost && remote ? (
+            <RemoteHostView key={remoteHost.id} host={remoteHost} view={remote.view} activeSlot={remoteSlot} slots={remoteHostSlots}
+              terminals={terminals} maxTerminals={settings.maxPerProject} closeActiveTab={closeActiveTab}
+              onSelectFiles={() => setRemote({ hostId: remoteHost.id, view: 'files' })}
+              onSelectTerminal={slot => {
+                setRemoteSlots(previous => ({ ...previous, [remoteHost.id]: slot }));
+                setRemote({ hostId: remoteHost.id, view: 'terminal' });
+              }}
+              onNewTerminal={() => openRemoteTerminal(remoteHost.id)}
+              onEdit={() => hostAction('edit', remoteHost)} />
+          ) : projects.length === 0 ? (
             <Empty className="h1-group flex-1">
               <FolderPlus className="size-8 text-muted-foreground" />
               <EmptyTitle>暂无配置项目</EmptyTitle>
@@ -960,6 +1047,26 @@ export function App() {
             else if (groupForm.action === 'rename') await updateGroup(groupForm.group!.id, { name });
             else { await invoke('delete_group', { id: groupForm.group!.id }); await loadProjects(); }
           }} />}</MotionPresence>
+        <MotionPresence>{hostForm && <RemoteHostDialog host={hostForm.host} groups={[...new Set(hosts.flatMap(host => host.group ? [host.group] : []))]}
+          onClose={() => setHostForm(null)}
+          onDelete={hostForm.host ? () => { const host = hostForm.host!; setHostForm(null); dialogOpen.current = true; setDeleteHost(host); } : undefined}
+          onSaved={host => {
+            setHostForm(null);
+            setHosts(previous => previous.some(item => item.id === host.id) ? previous.map(item => item.id === host.id ? host : item) : [...previous, host]);
+            if (!hostForm.host) { setActiveLogProject(null); setRemote({ hostId: host.id, view: 'terminal' }); }
+            toast.success(hostForm.host ? '已保存' : `已添加「${host.name}」`);
+          }} />}</MotionPresence>
+        <MotionPresence>{importOpen && <RemoteImportDialog onClose={() => setImportOpen(false)} onImported={added => {
+          setImportOpen(false);
+          void loadHosts();
+          toast.success(added.length ? `已导入 ${added.length} 台主机` : '所选主机都已添加过');
+        }} />}</MotionPresence>
+        <MotionPresence>{deleteHost && <RemoteHostDeleteDialog host={deleteHost} onClose={() => setDeleteHost(null)} onDeleted={() => {
+          const id = deleteHost.id;
+          setDeleteHost(null);
+          setHosts(previous => previous.filter(host => host.id !== id));
+          setRemote(current => current?.hostId === id ? null : current);
+        }} />}</MotionPresence>
         <MotionPresence>{settingsOpen && !updater.isModalOpen && <SettingsDialog settings={settings} updater={updater} permissions={permissions}
           category={settingsCategory} onCategoryChange={setSettingsCategory}
           onClose={() => setSettingsOpen(false)}

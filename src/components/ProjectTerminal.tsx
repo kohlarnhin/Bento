@@ -15,7 +15,8 @@ export interface ProjectTerminalControls {
 }
 
 export const ProjectTerminal = forwardRef<ProjectTerminalControls, {
-  project: ProjectConfig;
+  /** A project, or a remote host keyed by its `ssh:` terminal id. */
+  project: Pick<ProjectConfig, 'id' | 'name' | 'displayName'>;
   activeSlot: number;
   terminalNumber: number;
   interactive: boolean;
