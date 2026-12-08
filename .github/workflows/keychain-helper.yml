@@ -159,15 +159,26 @@ jobs:
           bash keychain-helper/ci-smoke.sh "${RUNNER_TEMP}/keychain-helper/bento-keychain-helper" "$IDENTITY" > "$LOG" 2>&1
           STATUS=$?
           cat "$LOG"
-          if [[ $STATUS -ne 0 ]]; then
-            # The whole log as one annotation, readable without signing in to GitHub.
-            python3 - "$LOG" <<'PY'
-          import sys
-          text = open(sys.argv[1], errors="replace").read()[-30000:]
-          print("::error title=keychain helper smoke test::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
-          PY
-            exit 1
-          fi
+          exit $STATUS
+
+      - name: Publish the smoke-test log to the keychain-helper/log branch
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="${RUNNER_TEMP}/keychain-helper-smoke.log"
+          [[ -f "$LOG" ]] || exit 0
+          PUBLISH="$(mktemp -d)"
+          cp "$LOG" "$PUBLISH/smoke.log"
+          cd "$PUBLISH"
+          git init -q -b log
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -m "smoke log for ${GITHUB_SHA} (run ${GITHUB_RUN_ID})"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/keychain-helper/log
 
       - name: Publish the signed helper to the keychain-helper/artifact branch
         env:
