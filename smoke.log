@@ -1,0 +1,52 @@
+[1m[92m   Compiling[0m libc v0.2.191
+[1m[92m   Compiling[0m core-foundation-sys v0.8.7
+[1m[92m   Compiling[0m bitflags v2.13.2
+[1m[92m   Compiling[0m security-framework-sys v2.17.0
+[1m[92m   Compiling[0m core-foundation v0.10.1
+[1m[92m   Compiling[0m security-framework v3.7.0
+[1m[92m   Compiling[0m bento-keychain-helper v1.0.0 (/Users/runner/work/Bento/Bento/keychain-helper)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 6.35s
+/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/tmp.irV0xOJtrx/smoke-bento: replacing existing signature
+/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/tmp.irV0xOJtrx/smoke-other: replacing existing signature
+Executable=/private/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/tmp.irV0xOJtrx/smoke-bento
+designated => identifier "com.apphub.app" and certificate leaf = H"0b678e3db041076e7d182bb2d53c387f0d6542db"
+[1m[92m   Compiling[0m libc v0.2.191
+[1m[92m   Compiling[0m core-foundation-sys v0.8.7
+[1m[92m   Compiling[0m bitflags v2.13.2
+[1m[92m   Compiling[0m security-framework-sys v2.17.0
+[1m[92m   Compiling[0m core-foundation v0.10.1
+[1m[92m   Compiling[0m security-framework v3.7.0
+[1m[92m   Compiling[0m bento-keychain-helper v1.0.0 (/Users/runner/work/Bento/Bento/keychain-helper)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 6.38s
+ok   handshake
+ok   read with no item is NotFound
+ok   write creates the item
+ok   read returns it
+ok   write replaces it
+ok   read returns the new data
+ok   delete removes it
+ok   read after delete is NotFound
+ok   delete again is NotFound
+ok   helper exits when Bento closes the socket
+ok   oversized request is BadRequest
+ok   helper stops after a bad request
+ok   other arguments are refused
+ok   --version
+bento-keychain-helper: refused: caller is not Bento: code failed to satisfy specified code requirement(s)
+ok   unsigned caller is refused
+ok   helper exits after refusing
+ok   handshake
+ok   read with no item is NotFound
+ok   write creates the item
+ok   read returns it
+ok   write replaces it
+ok   read returns the new data
+ok   delete removes it
+ok   read after delete is NotFound
+ok   delete again is NotFound
+ok   helper exits when Bento closes the socket
+ok   oversized request is BadRequest
+ok   helper stops after a bad request
+ok   other arguments are refused
+ok   --version
+keychain helper smoke test passed
