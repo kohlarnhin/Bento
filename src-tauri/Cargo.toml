@@ -30,6 +30,10 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 portable-pty = "0.9"
 russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp = "4"
+# 从 Termius 导入: snappy blocks in its LevelDB, base64 fields sealed with NaCl secretbox.
+snap = "1"
+base64 = "0.22"
+crypto_secretbox = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.4"
@@ -38,6 +42,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace", "libc"] }
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"] }
 block2 = "=0.6.2"
+security-framework = "3"
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "bitflags", "UNUserNotificationCenter", "UNNotification", "UNNotificationResponse", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
 
 [profile.dev]

@@ -319,6 +319,28 @@ export interface SshImportCandidate {
   proxy: boolean;
   exists: boolean;
 }
+export type SshImportSource = 'sshConfig' | 'termius';
+export interface TermiusCandidate {
+  id: string;
+  name: string;
+  address: string;
+  port: number;
+  username: string;
+  group: string | null;
+  tags: string[];
+  hasPassword: boolean;
+  keyLabel: string | null;
+  notes: string[];
+  exists: boolean;
+  importable: boolean;
+}
+export interface TermiusScan {
+  token: string;
+  source: string;
+  candidates: TermiusCandidate[];
+  keys: number;
+  skipped: string[];
+}
 export type SftpPrompt =
   | { kind: 'hostKey'; host: string; keyType: string; fingerprint: string }
   | { kind: 'password'; message: string | null }

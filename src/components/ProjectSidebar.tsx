@@ -1,6 +1,6 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react';
-import { ArrowDownToLine, Check, ChevronRight, FileInput, FolderOpen, FolderPlus, GripVertical, ListFilter, MoreHorizontal, Pencil, Pin, Plus, RefreshCw, Search, Server, Settings, Square, SquareTerminal, Trash2, X } from 'lucide-react';
+import { ArrowDownToLine, Check, ChevronRight, FileInput, FolderOpen, FolderPlus, GripVertical, Import, ListFilter, MoreHorizontal, Pencil, Pin, Plus, RefreshCw, Search, Server, Settings, Square, SquareTerminal, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { PortConflict, ProjectConfig, ProjectGroup, ProjectSelection, ProjectStatus, Snippet, SshHost, TerminalCompletion } from '../types';
 import { hostSections, hostTarget, remoteTerminalId } from '../lib/remoteHosts';
@@ -68,7 +68,7 @@ interface Props {
   selectedHostId: string | null;
   onSelectHost: (hostId: string) => void;
   onHostAction: (action: RemoteHostAction, host: SshHost) => void;
-  onAddHost: (source: 'form' | 'import') => void;
+  onAddHost: (source: 'form' | 'import' | 'termius') => void;
 }
 
 export type RemoteHostAction = 'terminal' | 'files' | 'edit' | 'delete';
@@ -470,7 +470,8 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
     const rect = button.getBoundingClientRect();
     setMenu({ x: rect.left, y: rect.bottom + 4, items: [
       { label: '添加主机…', icon: <Plus />, onSelect: () => onAddHost('form') },
-      { label: '从 ~/.ssh/config 导入…', icon: <FileInput />, onSelect: () => onAddHost('import') },
+      { label: '从 SSH 配置文件导入…', icon: <FileInput />, onSelect: () => onAddHost('import') },
+      { label: '从 Termius 导入…', icon: <Import />, onSelect: () => onAddHost('termius') },
     ] });
   };
   const remoteSections = hostSections(hosts, searchQuery);
@@ -532,7 +533,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
         <p>通过 SSH 打开服务器终端，浏览、上传和下载文件。</p>
         <div className="mt-2 flex gap-1.5">
           <Button size="sm" className="h-7 gap-1 px-2.5 text-[11px]" onClick={() => onAddHost('form')} data-add-first-host><Plus className="!size-3.5" />添加主机</Button>
-          <Button size="sm" variant="outline" className="h-7 px-2.5 text-[11px]" onClick={() => onAddHost('import')} data-import-hosts>从 SSH 配置导入</Button>
+          <Button size="sm" variant="outline" className="h-7 px-2.5 text-[11px]" onClick={() => onAddHost('import')} data-import-hosts>导入主机…</Button>
         </div>
       </div>}
     </div>}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   baseName, breadcrumbs, emptyHostDraft, formatMode, formatModified, formatSize, hostSections, hostTarget, hostToDraft,
-  isDisconnectedError, isRemoteTerminal, joinRemote, parentPath, parsePort, remoteTerminalId, transferPercent,
+  isDisconnectedError, isRemoteTerminal, joinRemote, parentPath, parsePort, remoteTerminalId, termiusStats, transferPercent,
   uploadConflicts, validateEntryName, validateHostDraft, visibleEntries,
 } from '../src/lib/remoteHosts.ts';
 
@@ -92,4 +92,10 @@ test('Listing helpers: hidden files, names, upload conflicts and progress', () =
   assert.equal(transferPercent(300, 200), 100);
   assert.ok(isDisconnectedError('连接已断开，请重新连接'));
   assert.ok(!isDisconnectedError('权限不足'));
+});
+
+test('Termius import summary counts hosts Bento can save', () => {
+  const candidate = (id, extra = {}) => ({ id, importable: true, exists: false, ...extra });
+  assert.deepEqual(termiusStats({ candidates: [] }), { hosts: 0, fresh: 0 });
+  assert.deepEqual(termiusStats({ candidates: [candidate('a'), candidate('b', { exists: true }), candidate('c', { importable: false })] }), { hosts: 2, fresh: 1 });
 });

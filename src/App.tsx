@@ -59,6 +59,7 @@ import {
   Snippet,
   SnippetChange,
   SshHost,
+  SshImportSource,
 } from './types';
 import './components/terminal.css';
 
@@ -152,7 +153,7 @@ export function App() {
   const [remote, setRemote] = useState<{ hostId: string; view: RemoteView } | null>(null);
   const [remoteSlots, setRemoteSlots] = useState<Record<string, number>>({});
   const [hostForm, setHostForm] = useState<{ host?: SshHost } | null>(null);
-  const [importOpen, setImportOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState<SshImportSource | null>(null);
   const [deleteHost, setDeleteHost] = useState<SshHost | null>(null);
   const remoteHost = remote ? hosts.find(host => host.id === remote.hostId) : undefined;
   const remoteHostSlots = remoteHost ? getProjectTerminalSlots(remoteTerminalId(remoteHost.id), terminals) : [];
@@ -463,11 +464,11 @@ export function App() {
     else if (action === 'edit') { dialogOpen.current = true; setHostForm({ host }); }
     else { dialogOpen.current = true; setDeleteHost(host); }
   }, [openRemoteTerminal]);
-  const addHost = useCallback((source: 'form' | 'import') => {
+  const addHost = useCallback((source: 'form' | 'import' | 'termius') => {
     if (dialogOpen.current) return;
     dialogOpen.current = true;
     if (source === 'form') setHostForm({});
-    else setImportOpen(true);
+    else setImportOpen(source === 'termius' ? 'termius' : 'sshConfig');
   }, []);
 
   const openAgent = useCallback(async (projectId: string, argv: AgentArgv) => {
@@ -1089,8 +1090,8 @@ export function App() {
             if (!hostForm.host) { setActiveLogProject(null); setRemote({ hostId: host.id, view: 'terminal' }); }
             toast.success(hostForm.host ? '已保存' : `已添加「${host.name}」`);
           }} />}</MotionPresence>
-        <MotionPresence>{importOpen && <RemoteImportDialog onClose={() => setImportOpen(false)} onImported={added => {
-          setImportOpen(false);
+        <MotionPresence>{importOpen && <RemoteImportDialog initialSource={importOpen} onClose={() => setImportOpen(null)} onImported={added => {
+          setImportOpen(null);
           void loadHosts();
           toast.success(added.length ? `已导入 ${added.length} 台主机` : '所选主机都已添加过');
         }} />}</MotionPresence>

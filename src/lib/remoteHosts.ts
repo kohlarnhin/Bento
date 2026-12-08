@@ -1,4 +1,4 @@
-import type { SftpEntry, SshHost, SshHostDraft } from '../types';
+import type { SftpEntry, SshHost, SshHostDraft, TermiusScan } from '../types';
 import { pinyinMatcher } from './pinyinSearch.ts';
 import { substringMatch } from './sidebarModel.ts';
 
@@ -49,6 +49,12 @@ export function validateHostDraft(draft: SshHostDraft): string | null {
   if ([...draft.name.trim()].length > 60) return '名称最多 60 个字符';
   if ([...(draft.group?.trim() ?? '')].length > 40) return '分组名称最多 40 个字符';
   return null;
+}
+
+/** Counts for the Termius import summary: hosts Bento can save, and how many of them are new. */
+export function termiusStats(scan: Pick<TermiusScan, 'candidates'>): { hosts: number; fresh: number } {
+  const importable = scan.candidates.filter(item => item.importable);
+  return { hosts: importable.length, fresh: importable.filter(item => !item.exists).length };
 }
 
 export interface HostSection { group: string | null; hosts: SshHost[] }

@@ -3,8 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { homeDir } from '@tauri-apps/api/path';
 import { open } from '@tauri-apps/plugin-dialog';
 import { FolderOpen } from 'lucide-react';
-import type { SshAuthMethod, SshHost, SshHostDraft, SshImportCandidate } from '../types';
-import { emptyHostDraft, hostTarget, hostToDraft, parsePort, validateHostDraft } from '../lib/remoteHosts';
+import type { SshAuthMethod, SshHost, SshHostDraft, SshImportCandidate, SshImportSource, TermiusScan } from '../types';
+import { emptyHostDraft, hostTarget, hostToDraft, parsePort, termiusStats, validateHostDraft } from '../lib/remoteHosts';
 import { hostDocs } from '../lib/remoteEditors';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -21,7 +21,7 @@ const authOptions: { value: SshAuthMethod; label: string }[] = [
 const authHints: Record<SshAuthMethod, string> = {
   auto: '依次尝试 ssh-agent 和 ~/.ssh 中的默认密钥，都不行时再询问密码。',
   key: '使用指定的私钥文件登录。私钥有密码短语时会在连接时询问。',
-  password: '密码不会保存：终端由 ssh 询问，文件管理首次连接时询问，本次运行期间记住。',
+  password: '密码默认不保存：终端由 ssh 询问，文件管理首次连接时询问，本次运行期间记住。从 Termius 导入时可选择把密码存到 macOS 钥匙串，连接时自动使用。',
 };
 
 const preventImeSubmit = (event: React.KeyboardEvent) => {
@@ -127,11 +127,54 @@ export function RemoteHostDialog({ host, groups, onClose, onSaved, onDelete }: {
   </Dialog>;
 }
 
-export function RemoteImportDialog({ onClose, onImported }: { onClose: () => void; onImported: (hosts: SshHost[]) => void }) {
+const importSources: { value: SshImportSource; label: string }[] = [
+  { value: 'sshConfig', label: 'SSH 配置文件' },
+  { value: 'termius', label: 'Termius' },
+];
+
+/** Import hosts from ~/.ssh/config or from the local Termius app. */
+export function RemoteImportDialog({ initialSource = 'sshConfig', onClose, onImported }: {
+  initialSource?: SshImportSource;
+  onClose: () => void;
+  onImported: (hosts: SshHost[]) => void;
+}) {
+  const [source, setSource] = useState<SshImportSource>(initialSource);
+  const [busy, setBusy] = useState(false);
+  const close = () => {
+    if (busy) return;
+    void invoke('remote_termius_discard').catch(() => undefined);
+    onClose();
+  };
+  const imported = (hosts: SshHost[]) => {
+    void invoke('remote_termius_discard').catch(() => undefined);
+    onImported(hosts);
+  };
+  return <Dialog open onOpenChange={open => { if (!open) close(); }}>
+    <DialogContent className="max-w-lg" data-remote-import-dialog hideClose={busy}>
+      <DialogHeader>
+        <DialogTitle>导入主机</DialogTitle>
+        <DialogDescription>选择来源，再勾选要添加到 Bento 的主机。导入只读取来源的数据，不会修改它。</DialogDescription>
+      </DialogHeader>
+      <SegmentedControl<SshImportSource> label="导入来源" options={importSources} value={source} disabled={busy}
+        onChange={value => setSource(value)} />
+      {source === 'sshConfig'
+        ? <SshConfigImport busy={busy} setBusy={setBusy} onCancel={close} onImported={imported} />
+        : <TermiusImport busy={busy} setBusy={setBusy} onCancel={close} onImported={imported} />}
+    </DialogContent>
+  </Dialog>;
+}
+
+interface ImportPaneProps {
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
+  onCancel: () => void;
+  onImported: (hosts: SshHost[]) => void;
+}
+
+function SshConfigImport({ busy: saving, setBusy: setSaving, onCancel, onImported }: ImportPaneProps) {
   const [candidates, setCandidates] = useState<SshImportCandidate[]>();
   const [chosen, setChosen] = useState(new Set<string>());
   const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
   useEffect(() => {
     let active = true;
     void invoke<SshImportCandidate[]>('remote_ssh_config_hosts').then(result => {
@@ -154,35 +197,113 @@ export function RemoteImportDialog({ onClose, onImported }: { onClose: () => voi
       .then(onImported, reason => setError(String(reason)))
       .finally(() => setSaving(false));
   };
-  return <Dialog open onOpenChange={open => { if (!open && !saving) onClose(); }}>
-    <DialogContent className="max-w-md" data-remote-import-dialog hideClose={saving}>
-      <DialogHeader>
-        <DialogTitle>从 ~/.ssh/config 导入</DialogTitle>
-        <DialogDescription>选择要添加到 Bento 的主机。导入不会修改你的 SSH 配置文件。</DialogDescription>
-      </DialogHeader>
-      <div className="h1-group max-h-[46vh] overflow-y-auto p-1.5" role="group" aria-label="可导入的主机">
-        {!candidates ? <p className="p-3 text-xs text-muted-foreground">正在读取…</p>
-          : !candidates.length ? <p className="p-3 text-xs leading-relaxed text-muted-foreground">没有找到可导入的主机。~/.ssh/config 中的具体 Host 条目（不含 * 通配）会出现在这里。</p>
-          : candidates.map(item => <label key={item.alias} className="flex cursor-pointer items-start gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--h1-hover)] has-[:disabled]:cursor-default has-[:disabled]:opacity-55">
-            <input type="checkbox" className="mt-1 accent-[hsl(var(--primary))]" checked={item.exists || chosen.has(item.alias)}
-              disabled={item.exists || saving} onChange={() => toggle(item.alias)} />
+  return <>
+    <div className="h1-group max-h-[46vh] overflow-y-auto p-1.5" role="group" aria-label="可导入的主机" data-import-source="ssh-config">
+      {!candidates ? <p className="p-3 text-xs text-muted-foreground">正在读取 ~/.ssh/config…</p>
+        : !candidates.length ? <p className="p-3 text-xs leading-relaxed text-muted-foreground">没有找到可导入的主机。~/.ssh/config 中的具体 Host 条目（不含 * 通配）会出现在这里。</p>
+        : candidates.map(item => <label key={item.alias} className="flex cursor-pointer items-start gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--h1-hover)] has-[:disabled]:cursor-default has-[:disabled]:opacity-55">
+          <input type="checkbox" className="mt-1 accent-[hsl(var(--primary))]" checked={item.exists || chosen.has(item.alias)}
+            disabled={item.exists || saving} onChange={() => toggle(item.alias)} />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-[13px] font-medium">{item.alias}{item.exists && <span className="ml-2 text-[11px] font-normal text-muted-foreground">已添加</span>}</span>
+            <span className="block truncate text-[11.5px] text-muted-foreground">
+              {hostTarget({ address: item.hostName, port: item.port ?? 22, username: item.user ?? '' })}
+              {item.identityFile && ` · ${item.identityFile}`}
+            </span>
+            {item.proxy && <span className="block text-[11px] text-muted-foreground">通过跳板机连接：终端可用，文件管理暂不支持</span>}
+          </span>
+        </label>)}
+    </div>
+    {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    <div className="flex justify-end gap-2">
+      <Button variant="outline" disabled={saving} onClick={onCancel}>取消</Button>
+      <Button disabled={saving || !chosen.size} onClick={submit}>{saving ? '导入中…' : `导入 ${chosen.size} 台主机`}</Button>
+    </div>
+  </>;
+}
+
+function TermiusImport({ busy, setBusy, onCancel, onImported }: ImportPaneProps) {
+  const [scan, setScan] = useState<TermiusScan>();
+  const [phase, setPhase] = useState<'intro' | 'reading' | 'ready'>('intro');
+  const [chosen, setChosen] = useState(new Set<string>());
+  const [withPasswords, setWithPasswords] = useState(true);
+  const [error, setError] = useState('');
+  const read = () => {
+    if (busy) return;
+    setBusy(true);
+    setPhase('reading');
+    setError('');
+    void invoke<TermiusScan>('remote_termius_scan').then(result => {
+      setScan(result);
+      setChosen(new Set(result.candidates.filter(item => item.importable && !item.exists).map(item => item.id)));
+      setPhase('ready');
+    }, reason => { setError(String(reason)); setPhase('intro'); }).finally(() => setBusy(false));
+  };
+  const toggle = (id: string) => setChosen(previous => {
+    const next = new Set(previous);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const submit = () => {
+    if (!scan || !chosen.size || busy) return;
+    setBusy(true);
+    setError('');
+    void invoke<SshHost[]>('remote_termius_import', { token: scan.token, ids: [...chosen], withPasswords })
+      .then(onImported, reason => setError(String(reason)))
+      .finally(() => setBusy(false));
+  };
+  const stats = scan ? termiusStats(scan) : null;
+  return <>
+    {phase !== 'ready' || !scan ? <div className="h1-group space-y-2 p-3 text-[12px] leading-relaxed text-muted-foreground" data-import-source="termius">
+      <p>Bento 会只读地读取这台 Mac 上 Termius 的本地数据（官网版或 App Store 版），包括主机、分组、用户名、私钥和密码，不会修改 Termius，也不需要关闭它。</p>
+      <p className="text-foreground">读取时 macOS 会弹出钥匙串授权框，询问是否允许访问「Termius」的钥匙串项目（Termius 用它加密本地数据），请输入登录密码并点「允许」。</p>
+      <p>App Store 版的数据在它的沙盒里，macOS 可能还会询问是否允许 Bento 访问其他 App 的数据。</p>
+      {phase === 'reading' && <p role="status" className="text-foreground" data-termius-reading>正在读取…请留意系统弹出的授权框。</p>}
+    </div> : <>
+      <p className="text-[12px] text-muted-foreground" data-termius-stats>
+        {scan.source}：{stats!.hosts} 台主机 · {scan.keys} 个密钥{scan.skipped.length > 0 && ` · 跳过 ${scan.skipped.length} 项`}
+      </p>
+      {scan.skipped.length > 0 && <details className="rounded-lg border border-card-border px-3 py-2 text-[11.5px] text-muted-foreground" data-termius-skipped>
+        <summary className="cursor-pointer select-none">查看跳过的项目及原因</summary>
+        <ul className="mt-1.5 list-disc space-y-0.5 pl-4">{scan.skipped.map((reason, index) => <li key={index} className="break-all">{reason}</li>)}</ul>
+      </details>}
+      <div className="h1-group max-h-[40vh] overflow-y-auto p-1.5" role="group" aria-label="Termius 中的主机" data-import-source="termius">
+        {!scan.candidates.length ? <p className="p-3 text-xs text-muted-foreground">Termius 里没有可导入的主机。</p>
+          : scan.candidates.map(item => <label key={item.id} className="flex cursor-pointer items-start gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--h1-hover)] has-[:disabled]:cursor-default has-[:disabled]:opacity-55">
+            <input type="checkbox" className="mt-1 accent-[hsl(var(--primary))]" checked={item.exists || chosen.has(item.id)}
+              disabled={item.exists || !item.importable || busy} onChange={() => toggle(item.id)} />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-[13px] font-medium">{item.alias}{item.exists && <span className="ml-2 text-[11px] font-normal text-muted-foreground">已添加</span>}</span>
+              <span className="block truncate text-[13px] font-medium">{item.name}{item.exists && <span className="ml-2 text-[11px] font-normal text-muted-foreground">已添加</span>}</span>
               <span className="block truncate text-[11.5px] text-muted-foreground">
-                {hostTarget({ address: item.hostName, port: item.port ?? 22, username: item.user ?? '' })}
-                {item.identityFile && ` · ${item.identityFile}`}
+                {hostTarget({ address: item.address, port: item.port, username: item.username })}
+                {item.group && ` · ${item.group}`}
+                {item.keyLabel && ` · 私钥 ${item.keyLabel}`}
+                {item.hasPassword && ' · 有密码'}
               </span>
-              {item.proxy && <span className="block text-[11px] text-muted-foreground">通过跳板机连接：终端可用，文件管理暂不支持</span>}
+              {item.tags.length > 0 && <span className="mt-0.5 flex flex-wrap gap-1">{item.tags.map(tag =>
+                <span key={tag} className="rounded bg-[var(--h1-hover)] px-1.5 text-[10.5px] text-muted-foreground">{tag}</span>)}</span>}
+              {item.notes.map(note => <span key={note} className="block text-[11px] text-muted-foreground">{note}</span>)}
             </span>
           </label>)}
       </div>
-      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-      <div className="flex justify-end gap-2">
-        <Button variant="outline" disabled={saving} onClick={onClose}>取消</Button>
-        <Button disabled={saving || !chosen.size} onClick={submit}>{saving ? '导入中…' : `导入 ${chosen.size} 台主机`}</Button>
-      </div>
-    </DialogContent>
-  </Dialog>;
+      <label className="flex cursor-pointer items-start gap-2.5 px-0.5 text-[12px]">
+        <input type="checkbox" className="mt-0.5 accent-[hsl(var(--primary))]" checked={withPasswords} disabled={busy}
+          onChange={event => setWithPasswords(event.target.checked)} data-termius-passwords />
+        <span>同时导入密码（存到 macOS 钥匙串）
+          <span className="block text-[11px] text-muted-foreground">
+            {withPasswords ? '密码和私钥密码短语存到钥匙串，连接时自动使用；删除主机时一并删除。' : '不保存密码，连接时再输入。'}
+          </span>
+        </span>
+      </label>
+    </>}
+    {error && <p role="alert" className="whitespace-pre-line break-all text-xs text-destructive" data-termius-error>{error}</p>}
+    <div className="flex justify-end gap-2">
+      <Button variant="outline" disabled={busy} onClick={onCancel}>取消</Button>
+      {phase === 'ready' && scan
+        ? <Button disabled={busy || !chosen.size} onClick={submit}>{busy ? '导入中…' : `导入 ${chosen.size} 台主机`}</Button>
+        : <Button disabled={busy} onClick={read} data-termius-read>{phase === 'reading' ? '读取中…' : error ? '重新读取' : '读取 Termius 数据'}</Button>}
+    </div>
+  </>;
 }
 
 export function RemoteHostDeleteDialog({ host, onClose, onDeleted }: { host: SshHost; onClose: () => void; onDeleted: () => void }) {

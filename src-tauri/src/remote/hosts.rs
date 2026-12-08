@@ -258,21 +258,30 @@ pub fn is_duplicate(existing: &[SshHost], draft: &HostDraft) -> bool {
 
 /// Saves the drafts that are not already present. Returns the hosts that were added.
 pub fn import(conn: &Connection, drafts: Vec<HostDraft>) -> Result<Vec<SshHost>, String> {
+    import_with(conn, drafts, |_| Ok(()))
+}
+
+/// Like [`import`], but runs `before_commit` with each added host and the index of the draft
+/// it came from while the transaction is still open: when it fails, nothing is saved.
+pub fn import_with(
+    conn: &Connection, drafts: Vec<HostDraft>, before_commit: impl FnOnce(&[(usize, SshHost)]) -> Result<(), String>,
+) -> Result<Vec<SshHost>, String> {
     let transaction = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|err| format!("导入失败：{err}"))?;
     let mut existing = list(&transaction)?;
     let mut added = Vec::new();
-    for draft in drafts {
+    for (index, draft) in drafts.into_iter().enumerate() {
         let draft = normalize(draft)?;
         if is_duplicate(&existing, &draft) {
             continue;
         }
         let host = insert(&transaction, draft)?;
         existing.push(host.clone());
-        added.push(host);
+        added.push((index, host));
     }
+    before_commit(&added)?;
     transaction.commit().map_err(|err| format!("导入失败：{err}"))?;
-    Ok(added)
+    Ok(added.into_iter().map(|(_, host)| host).collect())
 }
 
 #[cfg(test)]
@@ -356,6 +365,22 @@ mod tests {
         assert_eq!(list(&conn).unwrap().len(), 3);
         // A bad draft rolls the whole import back.
         assert!(import(&conn, vec![draft("d.example.com"), draft("-bad")]).is_err());
+        assert_eq!(list(&conn).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn import_with_reports_draft_indexes_and_can_veto() {
+        let conn = db();
+        insert(&conn, draft("a.example.com")).unwrap();
+        let mut seen = Vec::new();
+        let added = import_with(&conn, vec![draft("a.example.com"), draft("x.example.com"), draft("y.example.com")], |added| {
+            seen = added.iter().map(|(index, host)| (*index, host.address.clone())).collect();
+            Ok(())
+        }).unwrap();
+        assert_eq!(seen, [(1, "x.example.com".to_string()), (2, "y.example.com".to_string())]);
+        assert_eq!(added.len(), 2);
+        // A failing callback (say, the keychain refused) saves nothing.
+        assert!(import_with(&conn, vec![draft("z.example.com")], |_| Err("钥匙串".into())).is_err());
         assert_eq!(list(&conn).unwrap().len(), 3);
     }
 }

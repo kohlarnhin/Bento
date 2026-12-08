@@ -674,6 +674,16 @@ async fn open_config_file() -> Result<(), String> {
     Ok(())
 }
 
+/// When ssh runs Bento as its askpass helper (see remote/askpass.rs), answers and returns the
+/// exit code; `None` for a normal launch.
+pub fn askpass_main() -> Option<i32> {
+    remote::askpass::run(|host, question| match question {
+        remote::askpass::Question::Password => remote::keychain::password(host),
+        remote::askpass::Question::Passphrase => remote::keychain::passphrase(host),
+        _ => None,
+    })
+}
+
 pub fn run() {
     let process_map: ProcessMap = Arc::new(Mutex::new(lifecycle::RuntimeState::default()));
 
@@ -838,6 +848,9 @@ pub fn run() {
         remote::remote_host_delete,
         remote::remote_ssh_config_hosts,
         remote::remote_hosts_import,
+        remote::remote_termius_scan,
+        remote::remote_termius_import,
+        remote::remote_termius_discard,
         remote::sftp_connect,
         remote::sftp_disconnect,
         remote::sftp_list,
