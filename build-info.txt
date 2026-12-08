@@ -1,0 +1,5 @@
+rustc 1.100.1 (20ddd0171 2026-11-25)
+ProductName:		macOS
+ProductVersion:		26.7.2
+BuildVersion:		25G332
+source commit 2f202c1e05a28580d6b5e967efefc1822c4f8948
