@@ -860,6 +860,8 @@ pub fn run() {
         remote::sftp_download,
         remote::sftp_upload,
         remote::sftp_cancel,
+        remote::sftp_sudo_begin,
+        remote::sftp_sudo_end,
         remote::sftp_read_text,
         remote::sftp_write_text,
         remote::remote_editor_unsaved,

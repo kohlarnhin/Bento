@@ -3,12 +3,15 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { ArrowDown, ArrowUp, ChevronRight, Download, File, FilePen, FileUp, Folder, FolderPlus, Link2, Pencil, RefreshCw, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
+import {
+  ArrowDown, ArrowUp, ChevronRight, Download, File, FilePen, FileUp, Folder, FolderPlus, Link2, Pencil, RefreshCw, ShieldAlert, TextCursorInput, Trash2,
+  TriangleAlert, Upload, X,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import type { SftpConnectResponse, SftpEntry, SftpListing, SftpPrompt, SftpTransferProgress, SshHost } from '../types';
 import {
-  baseName, breadcrumbs, formatMode, formatModified, formatSize, hostTarget, isDisconnectedError, parentPath, transferPercent,
-  uploadConflicts, validateEntryName, visibleEntries,
+  baseName, breadcrumbs, formatMode, formatModified, formatSize, hostTarget, isDisconnectedError, isPermissionError, joinRemote, parentPath,
+  sudoWriteTitle, transferPercent, uploadConflicts, validateEntryName, validateTypedPath, visibleEntries,
 } from '../lib/remoteHosts';
 import { canEdit, entryAction } from '../lib/remoteEditor';
 import { cn } from '../lib/utils';
@@ -31,7 +34,18 @@ export interface SftpControls {
   reconnect: () => void;
   markDisconnected: (message: string) => void;
   download: (entry: SftpEntry) => void;
+  /** Whether sudo mode is on for this connection. */
+  sudo: () => boolean;
+  /** Turns sudo mode on after the user confirms (and gives a password if needed). */
+  requestSudo: () => Promise<boolean>;
+  /** In sudo mode, asks before a write as root; outside it, resolves true at once. */
+  confirmWrite: (action: string, paths: string[]) => Promise<boolean>;
 }
+type SudoBegin = { status: 'ready' } | { status: 'password'; message: string | null };
+type SudoAsk =
+  | { stage: 'confirm' }
+  | { stage: 'password'; message: string | null };
+interface WriteAsk { action: string; paths: string[]; resolve: (ok: boolean) => void }
 interface Transfer {
   id: string;
   name: string;
@@ -132,6 +146,74 @@ function EditDialog({ edit, onClose, onConfirm }: { edit: Edit; onClose: () => v
   </Dialog>;
 }
 
+/** Turning on sudo mode: a warning first, then the sudo password when the server needs one. */
+function SudoDialog({ host, ask, onConfirm, onPassword, onCancel }: {
+  host: SshHost; ask: SudoAsk; onConfirm: () => Promise<void>; onPassword: (password: string, remember: boolean) => Promise<void>; onCancel: () => void;
+}) {
+  const [password, setPassword] = useState('');
+  const [remember, setRemember] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const run = (work: Promise<void>) => { setBusy(true); void work.finally(() => setBusy(false)); };
+  return <Dialog open onOpenChange={open => { if (!open && !busy) onCancel(); }}>
+    <DialogContent className="max-w-md" hideClose={busy} data-sftp-sudo={ask.stage}>
+      {ask.stage === 'confirm' ? <>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2"><ShieldAlert className="size-4 text-[var(--sftp-sudo)]" aria-hidden="true" />开启 sudo 模式？</DialogTitle>
+          <DialogDescription className="break-words">文件管理会在 {hostTarget(host)} 上通过 sudo 以 root（管理员）身份列目录和读取文件。</DialogDescription>
+        </DialogHeader>
+        <ul className="h1-group list-disc space-y-1.5 py-2.5 pl-7 pr-3 text-[12.5px] leading-relaxed text-muted-foreground">
+          <li>root 可以读取、修改和删除服务器上的任何文件，误改系统文件可能导致服务器无法正常运行或无法登录。</li>
+          <li>保存、上传、新建、重命名和删除前，每次都会再请你确认一次操作对象。</li>
+          <li>以 root 新建或上传的文件属主是 root；覆盖已有文件时保留原来的属主和权限。</li>
+          <li>只对这个文件面板的本次连接有效，断开、重连或离开主机后自动关闭。</li>
+        </ul>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" disabled={busy} onClick={onCancel}>取消</Button>
+          <Button variant="destructive" disabled={busy} onClick={() => run(onConfirm())} data-sftp-sudo-confirm>{busy ? '正在检查 sudo…' : '开启 sudo 模式'}</Button>
+        </div>
+      </> : <form className="space-y-4" onKeyDown={preventImeSubmit} onSubmit={event => {
+        event.preventDefault();
+        if (password && !busy) run(onPassword(password, remember));
+      }}>
+        <DialogHeader>
+          <DialogTitle>输入 sudo 密码</DialogTitle>
+          <DialogDescription className="break-words">{hostTarget(host)} 的 sudo 需要密码，通常就是登录账号的密码。</DialogDescription>
+        </DialogHeader>
+        <Input type="password" autoFocus aria-label="sudo 密码" placeholder="密码" value={password} disabled={busy}
+          onChange={event => setPassword(event.target.value)} data-sftp-sudo-password />
+        <label className="flex cursor-pointer items-center gap-2 text-[12px] text-muted-foreground">
+          <input type="checkbox" className="accent-[hsl(var(--primary))]" checked={remember} disabled={busy} onChange={event => setRemember(event.target.checked)} />
+          本次运行记住（只保存在内存中，退出 Bento 后清除）
+        </label>
+        {ask.message && <p role="alert" className="text-xs text-destructive" data-sftp-sudo-error>{ask.message}</p>}
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>取消</Button>
+          <Button type="submit" disabled={busy || !password}>{busy ? '验证中…' : '确定'}</Button>
+        </div>
+      </form>}
+    </DialogContent>
+  </Dialog>;
+}
+
+/** The per-operation confirmation for a write in sudo mode. */
+function WriteConfirmDialog({ ask, onClose }: { ask: WriteAsk; onClose: (ok: boolean) => void }) {
+  return <Dialog open onOpenChange={open => { if (!open) onClose(false); }}>
+    <DialogContent className="max-w-md" data-sftp-sudo-write={ask.action}>
+      <DialogHeader>
+        <DialogTitle className="flex items-center gap-2"><ShieldAlert className="size-4 text-[var(--sftp-sudo)]" aria-hidden="true" />{sudoWriteTitle(ask.action, ask.paths.length)}</DialogTitle>
+        <DialogDescription>这次{ask.action}会通过 sudo 以 root 身份执行，涉及：</DialogDescription>
+      </DialogHeader>
+      <ul className="h1-group max-h-48 space-y-1 overflow-y-auto px-3 py-2.5 font-mono text-[12px]" data-sftp-sudo-paths>
+        {ask.paths.map(path => <li key={path} className="select-text break-all">{path}</li>)}
+      </ul>
+      <div className="flex justify-end gap-2">
+        <Button variant="outline" onClick={() => onClose(false)}>取消</Button>
+        <Button variant="destructive" autoFocus onClick={() => onClose(true)} data-sftp-sudo-write-confirm>以 root 身份{ask.action}</Button>
+      </div>
+    </DialogContent>
+  </Dialog>;
+}
+
 export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   host: SshHost;
   active: boolean;
@@ -153,6 +235,14 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   const [menu, setMenu] = useState<{ x: number; y: number; entry: SftpEntry } | null>(null);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [dropping, setDropping] = useState(false);
+  const [sudo, setSudoState] = useState(false);
+  const sudoRef = useRef(false);
+  const [sudoAsk, setSudoAsk] = useState<SudoAsk | null>(null);
+  const sudoDone = useRef<((ok: boolean) => void) | null>(null);
+  const [writeAsk, setWriteAsk] = useState<WriteAsk | null>(null);
+  const [pathDraft, setPathDraft] = useState<string | null>(null);
+  const [pathError, setPathError] = useState<{ message: string; permission: boolean } | null>(null);
+  const pathInput = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const mounted = useRef(true);
   const requested = useRef(0);
@@ -161,27 +251,81 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     try { localStorage.setItem(HIDDEN_KEY, String(showHidden)); } catch { /* In-memory fallback. */ }
   }, [showHidden]);
 
-  const fail = useCallback((error: unknown) => {
+  const setSudo = useCallback((on: boolean) => {
+    if (!on && sudoRef.current) void invoke('sftp_sudo_end', { hostId }).catch(() => undefined);
+    sudoRef.current = on;
+    if (mounted.current) setSudoState(on);
+  }, [hostId]);
+  // sudo mode ends with the panel.
+  useEffect(() => () => { if (sudoRef.current) void invoke('sftp_sudo_end', { hostId }).catch(() => undefined); }, [hostId]);
+
+  /** Asks to turn sudo mode on; resolves once it is on (true) or the user gave up (false). */
+  const requestSudo = useCallback(() => {
+    if (sudoRef.current) return Promise.resolve(true);
+    sudoDone.current?.(false);
+    return new Promise<boolean>(resolve => {
+      sudoDone.current = resolve;
+      setSudoAsk({ stage: 'confirm' });
+    });
+  }, []);
+  const finishSudo = (ok: boolean) => {
+    setSudoAsk(null);
+    const done = sudoDone.current;
+    sudoDone.current = null;
+    done?.(ok);
+  };
+  const beginSudo = async (password?: string, remember?: boolean) => {
+    try {
+      const result = await invoke<SudoBegin>('sftp_sudo_begin', { hostId, password: password ?? null, remember: remember ?? false });
+      if (!mounted.current) return;
+      if (result.status === 'password') { setSudoAsk({ stage: 'password', message: result.message }); return; }
+      setSudo(true);
+      toast.success('已开启 sudo 模式', { description: '正在以 root 身份浏览；写入前会逐一确认' });
+      finishSudo(true);
+    } catch (error) {
+      finishSudo(false);
+      if (isDisconnectedError(error)) { setPhase('disconnected'); setMessage(String(error)); }
+      else toast.error('无法开启 sudo 模式', { description: String(error) });
+    }
+  };
+
+  const confirmWrite = useCallback((action: string, paths: string[]) => {
+    if (!sudoRef.current) return Promise.resolve(true);
+    return new Promise<boolean>(resolve => setWriteAsk({ action, paths, resolve }));
+  }, []);
+
+  /** A permission error outside sudo mode: offer to retry as root. */
+  const offerSudo = useCallback((error: unknown, retry: () => Promise<unknown>) => {
+    toast.error('需要管理员权限', {
+      description: String(error),
+      action: { label: '使用 sudo', onClick: () => {
+        void requestSudo().then(ok => ok ? retry() : undefined).catch(reason => toast.error(String(reason)));
+      } },
+    });
+  }, [requestSudo]);
+
+  const fail = useCallback((error: unknown, retry?: () => Promise<unknown>) => {
     if (!mounted.current) return;
     if (isDisconnectedError(error)) {
       setPhase('disconnected');
       setMessage(String(error));
-    } else toast.error(String(error));
-  }, []);
+    } else if (retry && !sudoRef.current && isPermissionError(error)) offerSudo(error, retry);
+    else toast.error(String(error));
+  }, [offerSudo]);
 
   /** Shows `path`. A failure keeps the current listing; `quiet` leaves reporting to the caller. */
   const load = useCallback(async (path: string, quiet = false): Promise<unknown> => {
     const request = ++requested.current;
     setLoading(true);
     try {
-      const result = await invoke<SftpListing>('sftp_list', { hostId, path });
+      const result = await invoke<SftpListing>('sftp_list', { hostId, path, sudo: sudoRef.current });
       if (!mounted.current || request !== requested.current) return null;
       setListing(result);
       setSelected(previous => result.entries.some(entry => entry.path === previous) ? previous : null);
       setPhase('ready');
       return null;
     } catch (error) {
-      if (request === requested.current && !quiet) fail(error);
+      if (request === requested.current && !quiet) fail(error, () => load(path));
       return error ?? '读取目录失败';
     } finally {
       if (mounted.current && request === requested.current) setLoading(false);
@@ -189,6 +333,8 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   }, [hostId, fail]);
 
   const connect = useCallback(async (answer?: { password?: string; passphrase?: string; trustFingerprint?: string }) => {
+    // A new connection starts outside sudo mode.
+    setSudo(false);
     setPhase('connecting');
     setPrompt(null);
     setMessage('');
@@ -213,7 +359,7 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
       setPhase('error');
       setMessage(String(error));
     }
-  }, [hostId, load, listing?.path]);
+  }, [hostId, load, listing?.path, setSudo]);
 
   const started = useRef(false);
   useEffect(() => {
@@ -235,7 +381,8 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   const entries = useMemo(() => visibleEntries(listing?.entries ?? [], showHidden), [listing, showHidden]);
   const ready = phase === 'ready' && !!listing;
 
-  const runTransfer = useCallback(async (direction: Transfer['direction'], name: string, run: (id: string) => Promise<unknown>) => {
+  const runTransfer = useCallback(async (direction: Transfer['direction'], name: string, run: (id: string) => Promise<unknown>,
+    retry?: () => Promise<unknown>) => {
     const id = crypto.randomUUID();
     setTransfers(previous => [...previous.filter(item => item.state === 'running' || previous.length < 6), { id, name, direction, done: 0, total: null, state: 'running' }]);
     try {
@@ -245,18 +392,23 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     } catch (error) {
       const cancelled = String(error) === '已取消';
       setTransfers(previous => previous.map(item => item.id === id ? { ...item, state: cancelled ? 'cancelled' : 'error', error: String(error) } : item));
-      if (!cancelled) fail(error);
+      if (!cancelled) fail(error, retry);
       return false;
     }
   }, [fail]);
 
-  const upload = useCallback(async (paths: string[], dir: string) => {
-    for (const local of paths) {
+  const upload = useCallback(async (paths: string[], dir: string): Promise<void> => {
+    if (!(await confirmWrite('上传', paths.map(local => joinRemote(dir, baseName(local)))))) return;
+    const asRoot = sudoRef.current;
+    for (const [index, local] of paths.entries()) {
       if (!mounted.current) return;
-      await runTransfer('up', baseName(local), id => invoke('sftp_upload', { hostId, transferId: id, local, remoteDir: dir }));
+      const ok = await runTransfer('up', baseName(local), id => invoke('sftp_upload', { hostId, transferId: id, local, remoteDir: dir, sudo: asRoot }),
+        asRoot ? undefined : () => upload(paths.slice(index), dir));
+      // The rest needs the same permission; the 使用 sudo action retries them together.
+      if (!ok && !asRoot && !sudoRef.current) break;
     }
     if (mounted.current) await load(dir);
-  }, [hostId, runTransfer, load]);
+  }, [hostId, runTransfer, load, confirmWrite]);
 
   const requestUpload = useCallback((paths: string[]) => {
     if (!ready || !paths.length) return;
@@ -273,12 +425,14 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     } catch (error) { toast.error(`选择文件失败：${error}`); }
   };
 
-  const download = async (entry: SftpEntry) => {
+  const download = async (entry: SftpEntry, chosen?: string): Promise<void> => {
     if (entry.kind === 'dir') { toast.info('暂不支持下载文件夹，请进入文件夹后逐个下载文件'); return; }
     try {
-      const local = await save({ defaultPath: entry.name, title: `下载「${entry.name}」` });
+      const local = chosen ?? await save({ defaultPath: entry.name, title: `下载「${entry.name}」` });
       if (!local) return;
-      const ok = await runTransfer('down', entry.name, id => invoke('sftp_download', { hostId, transferId: id, remote: entry.path, local }));
+      const asRoot = sudoRef.current;
+      const ok = await runTransfer('down', entry.name, id => invoke('sftp_download', { hostId, transferId: id, remote: entry.path, local, sudo: asRoot }),
+        asRoot ? undefined : () => download(entry, local));
       if (ok) toast.success(`已下载「${entry.name}」`, { description: local });
     } catch (error) { toast.error(`下载失败：${error}`); }
   };
@@ -292,6 +446,7 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   const editable = (entry: SftpEntry) => !!onOpenFile && canEdit(entry);
 
   useEffect(() => { onPhase?.(phase, message); }, [onPhase, phase, message]);
+  useEffect(() => { if (phase === 'disconnected' || phase === 'error') setSudo(false); }, [phase, setSudo]);
   const downloadRef = useRef(download);
   downloadRef.current = download;
   useEffect(() => {
@@ -300,9 +455,81 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
       reconnect: () => { void connect(); },
       markDisconnected: text => { if (!mounted.current) return; setPhase('disconnected'); setMessage(text); },
       download: entry => { void downloadRef.current(entry); },
+      sudo: () => sudoRef.current,
+      requestSudo,
+      confirmWrite,
     };
     return () => { controls.current = null; };
-  }, [controls, connect]);
+  }, [controls, connect, requestSudo, confirmWrite]);
+
+  /** Runs a write; outside sudo mode a permission error offers to run it again as root. */
+  const write = async (action: string, paths: string[], run: (asRoot: boolean) => Promise<unknown>, dir: string) => {
+    if (!(await confirmWrite(action, paths))) return;
+    const asRoot = sudoRef.current;
+    try {
+      await run(asRoot);
+    } catch (error) {
+      if (!asRoot && isPermissionError(error)) {
+        offerSudo(error, async () => {
+          if (!(await confirmWrite(action, paths))) return;
+          try { await run(true); } catch (reason) { fail(reason); return; }
+          await load(dir);
+        });
+        return;
+      }
+      throw error;
+    }
+    await load(dir);
+  };
+
+  const toggleSudo = () => {
+    if (!sudoRef.current) {
+      // Show the current folder as root once sudo mode is on.
+      void requestSudo().then(ok => { if (ok && listing) void load(listing.path); });
+      return;
+    }
+    setSudo(false);
+    toast.info('已关闭 sudo 模式');
+    if (!listing) return;
+    // Back to the login user's view; a folder only root could read falls back to its parent.
+    void load(listing.path, true).then(error => {
+      if (!error) return;
+      if (isDisconnectedError(error)) { fail(error); return; }
+      void load('~');
+    });
+  };
+
+  const startPathEdit = () => {
+    if (!ready) return;
+    setPathError(null);
+    setPathDraft(path);
+    requestAnimationFrame(() => { pathInput.current?.focus(); pathInput.current?.select(); });
+  };
+  const goToPath = async () => {
+    if (pathDraft === null) return;
+    const problem = validateTypedPath(pathDraft);
+    if (problem) { setPathError({ message: problem, permission: false }); return; }
+    const error = await load(pathDraft.trim(), true);
+    if (!mounted.current) return;
+    if (!error) { setPathDraft(null); setPathError(null); return; }
+    if (isDisconnectedError(error)) { setPathDraft(null); fail(error); return; }
+    setPathError({ message: String(error), permission: !sudoRef.current && isPermissionError(error) });
+    pathInput.current?.focus();
+  };
+  // ⌘L edits the path, like a browser's address bar.
+  const pathEdit = useRef(startPathEdit);
+  pathEdit.current = startPathEdit;
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'l') {
+        event.preventDefault();
+        pathEdit.current();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [active]);
 
   // Finder drops onto the file list upload into the folder being shown.
   const dropState = useRef({ active, ready, requestUpload });
@@ -333,19 +560,45 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   const actionButton = (label: string, icon: React.ReactNode, onClick: () => void, disabled = false, extra?: Record<string, string>) =>
     <ActionTooltip label={label}><Button variant="outline" size="icon-sm" aria-label={label} disabled={disabled} onClick={onClick} {...extra}>{icon}</Button></ActionTooltip>;
 
-  return <div className="sftp-browser" data-sftp-browser={hostId} data-sftp-phase={phase}>
+  return <div className="sftp-browser" data-sftp-browser={hostId} data-sftp-phase={phase} data-sftp-sudo-mode={sudo || undefined}>
     <div className="sftp-toolbar" data-workspace-content>
       {actionButton('上一级', <ArrowUp />, () => { if (parent) void load(parent); }, !ready || !parent, { 'data-sftp-up': '' })}
-      <nav className="sftp-crumbs" aria-label="当前路径">
+      {pathDraft !== null ? <div className="sftp-path-edit">
+        <Input ref={pathInput} className="sftp-path-input" aria-label="前往路径" value={pathDraft} spellCheck={false} autoComplete="off"
+          aria-invalid={pathError ? true : undefined} placeholder="/etc/nginx 或 ~/app" data-sftp-path-input
+          onChange={event => { setPathDraft(event.target.value); setPathError(null); }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !(event.nativeEvent.isComposing || event.keyCode === 229)) { event.preventDefault(); void goToPath(); }
+            else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setPathDraft(null); setPathError(null); }
+          }}
+          onBlur={event => {
+            // Clicking 使用 sudo in the error keeps the field open.
+            if (event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest('.sftp-path-edit')) return;
+            if (!pathError) setPathDraft(null);
+          }} />
+        {pathError && <p role="alert" className="sftp-path-error" data-sftp-path-error>
+          <span className="min-w-0 break-words">{pathError.message}</span>
+          {pathError.permission && <button type="button" className="sftp-path-sudo" onClick={() => {
+            void requestSudo().then(ok => { if (ok) void goToPath(); });
+          }}>使用 sudo</button>}
+        </p>}
+      </div> : <nav className="sftp-crumbs" aria-label="当前路径" onDoubleClick={event => { if (event.target === event.currentTarget) startPathEdit(); }}>
         {ready && breadcrumbs(path).map((crumb, index, all) => <span key={crumb.path} className="flex min-w-0 items-center">
           {index > 1 && <ChevronRight className="sftp-crumb-separator" aria-hidden="true" />}
           <button type="button" className="sftp-crumb" aria-current={index === all.length - 1 ? 'location' : undefined}
             title={crumb.path} onClick={() => void load(crumb.path)}>{crumb.name}</button>
         </span>)}
-      </nav>
+        {ready && <ActionTooltip label="输入路径前往 (⌘L)"><button type="button" className="sftp-path-go" aria-label="输入路径前往" aria-keyshortcuts="Meta+L"
+          onClick={startPathEdit} data-sftp-path-edit><TextCursorInput aria-hidden="true" /></button></ActionTooltip>}
+      </nav>}
+      {sudo && <span className="sftp-sudo-badge" title="sudo 模式：正在以 root 身份操作这台主机" data-sftp-sudo-badge><ShieldAlert aria-hidden="true" />sudo</span>}
       <label className="sftp-hidden-toggle"><span>隐藏文件</span>
         <Switch checked={showHidden} onCheckedChange={setShowHidden} aria-label="显示隐藏文件" data-sftp-hidden-toggle /></label>
       {actionButton('刷新', <RefreshCw className={cn(loading && 'motion-safe:animate-spin')} />, () => { if (phase === 'ready' && listing) void load(path); else void connect(); }, phase === 'connecting', { 'data-sftp-refresh': '' })}
+      <ActionTooltip label={sudo ? '关闭 sudo 模式' : 'sudo 模式：以 root 身份访问需要管理员权限的文件'}>
+        <Button variant="outline" size="icon-sm" aria-label={sudo ? '关闭 sudo 模式' : '开启 sudo 模式'} aria-pressed={sudo} disabled={!ready && !sudo}
+          className="sftp-sudo-toggle" onClick={toggleSudo} data-sftp-sudo-toggle data-active={sudo || undefined}><ShieldAlert /></Button>
+      </ActionTooltip>
       {actionButton('新建文件夹', <FolderPlus />, () => setEdit({ kind: 'mkdir' }), !ready, { 'data-sftp-mkdir': '' })}
       <Button size="sm" className="gap-1.5" disabled={!ready} onClick={() => { void chooseUpload(); }} data-sftp-upload><Upload />上传</Button>
     </div>
@@ -434,15 +687,19 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     <MotionPresence>{edit && <EditDialog edit={edit} onClose={() => setEdit(null)} onConfirm={async value => {
       const dir = path;
       try {
-        if (edit.kind === 'mkdir') await invoke('sftp_mkdir', { hostId, dir, name: value });
-        else if (edit.kind === 'rename') await invoke('sftp_rename', { hostId, path: edit.entry.path, name: value });
-        else if (edit.kind === 'delete') await invoke('sftp_remove', { hostId, path: edit.entry.path });
+        if (edit.kind === 'mkdir') await write('新建文件夹', [joinRemote(dir, value)], asRoot => invoke('sftp_mkdir', { hostId, dir, name: value, sudo: asRoot }), dir);
+        else if (edit.kind === 'rename') {
+          const target = joinRemote(parentPath(edit.entry.path) ?? '/', value);
+          await write('重命名', [`${edit.entry.path} → ${target}`], asRoot => invoke('sftp_rename', { hostId, path: edit.entry.path, name: value, sudo: asRoot }), dir);
+        } else if (edit.kind === 'delete') await write('删除', [edit.entry.path], asRoot => invoke('sftp_remove', { hostId, path: edit.entry.path, sudo: asRoot }), dir);
         else { setEdit(null); void upload(edit.paths, dir); return; }
       } catch (error) {
         if (isDisconnectedError(error)) { setEdit(null); fail(error); return; }
         throw error;
       }
-      await load(dir);
     }} />}</MotionPresence>
+    <MotionPresence>{sudoAsk && <SudoDialog key={sudoAsk.stage} host={host} ask={sudoAsk} onCancel={() => finishSudo(false)}
+      onConfirm={() => beginSudo()} onPassword={(password, remember) => beginSudo(password, remember)} />}</MotionPresence>
+    <MotionPresence>{writeAsk && <WriteConfirmDialog ask={writeAsk} onClose={ok => { setWriteAsk(null); writeAsk.resolve(ok); }} />}</MotionPresence>
   </div>;
 }

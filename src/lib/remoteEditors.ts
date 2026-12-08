@@ -35,6 +35,8 @@ export interface RemoteDoc {
   version: EditorVersion | null;
   dirty: boolean;
   saving: boolean;
+  /** Opened in sudo mode: read and saved as root. */
+  sudo?: boolean;
   /** Set when the last save or reload failed for a reason other than a conflict. */
   error?: string;
 }
@@ -129,19 +131,19 @@ async function applyFile(id: string, file: RemoteTextFile) {
 
 export type OpenResult = { ok: true; id: string } | { ok: false; error: unknown };
 
-/** Opens `path` in a new tab (or shows its existing tab) and loads it. */
-export async function openRemoteFile(host: { id: string; name: string }, path: string): Promise<OpenResult> {
+/** Opens `path` in a new tab (or shows its existing tab) and loads it; `sudo` reads it as root. */
+export async function openRemoteFile(host: { id: string; name: string }, path: string, sudo = false): Promise<OpenResult> {
   const existing = snapshot.docs.find(doc => doc.hostId === host.id && doc.path === path);
   if (existing) { setActiveEditor(host.id, existing.id); return { ok: true, id: existing.id }; }
   if (hostDocs(host.id).length >= MAX_OPEN_EDITORS) return { ok: false, error: `最多同时打开 ${MAX_OPEN_EDITORS} 个文件，请先关闭一些` };
   const id = crypto.randomUUID();
   const doc: RemoteDoc = {
     id, hostId: host.id, hostName: host.name, path, name: fileName(path), language: detectLanguage(path), phase: 'loading',
-    eol: 'lf', mixedEol: false, bom: false, readonly: false, version: null, dirty: false, saving: false,
+    eol: 'lf', mixedEol: false, bom: false, readonly: false, version: null, dirty: false, saving: false, sudo,
   };
   emit({ docs: [...snapshot.docs, doc], active: { ...snapshot.active, [host.id]: id } });
   try {
-    const file = await invoke<RemoteTextFile>('sftp_read_text', { hostId: host.id, path });
+    const file = await invoke<RemoteTextFile>('sftp_read_text', { hostId: host.id, path, sudo });
     await applyFile(id, file);
     return { ok: true, id };
   } catch (error) {
@@ -197,6 +199,7 @@ export async function saveDoc(id: string, force = false): Promise<SaveOutcome> {
   try {
     const outcome = await invoke<SaveOutcome>('sftp_write_text', {
       hostId: doc.hostId, path: doc.path, text: sent.toString(), eol: doc.eol, bom: doc.bom, expected: force ? null : doc.version,
+      sudo: !!doc.sudo,
     });
     const current = live.get(id);
     if (outcome.status === 'saved' && current) {
@@ -215,8 +218,13 @@ export async function saveDoc(id: string, force = false): Promise<SaveOutcome> {
 export async function reloadDoc(id: string): Promise<RemoteTextFile> {
   const doc = getDoc(id);
   if (!doc) throw new Error('文件已关闭');
-  const file = await invoke<RemoteTextFile>('sftp_read_text', { hostId: doc.hostId, path: doc.path });
+  const file = await invoke<RemoteTextFile>('sftp_read_text', { hostId: doc.hostId, path: doc.path, sudo: !!doc.sudo });
   return file;
+}
+
+/** Switches a tab to reading and saving as root (it is reloaded right after). */
+export function setDocSudo(id: string, sudo: boolean) {
+  patch(id, { sudo });
 }
 
 /** After the mounted editor replaced its text with `file`, record it as the saved version. */

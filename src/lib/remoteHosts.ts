@@ -205,5 +205,25 @@ export function transferPercent(done: number, total: number | null | undefined):
   return Math.min(100, Math.floor((done / total) * 100));
 }
 
+/** The SFTP permission error (the backend's 权限不足 prefix); the file view offers sudo for it. */
+export const isPermissionError = (error: unknown) => String(error).startsWith('权限不足');
+
+/** sudo mode ended (reconnected or switched off) before an operation that needed it. */
+export const isSudoExpired = (error: unknown) => String(error).startsWith('sudo 模式已失效');
+
+/** A path typed into the file view's path bar: absolute or starting with ~. Mirrors the backend. */
+export function validateTypedPath(text: string): string | null {
+  const value = text.trim();
+  if (!value) return '请输入路径';
+  if (!(value.startsWith('/') || value === '~' || value.startsWith('~/'))) return '请输入以 / 或 ~ 开头的完整路径';
+  if (value.includes('\0')) return '路径无效';
+  return null;
+}
+
+/** Title of the confirmation shown before each write in sudo mode. */
+export function sudoWriteTitle(action: string, count: number): string {
+  return count > 1 ? `以 root 身份${action} ${count} 项？` : `以 root 身份${action}？`;
+}
+
 /** True for an error that means the SFTP connection is gone (the backend's 连接已断开 prefix). */
 export const isDisconnectedError = (error: unknown) => String(error).startsWith('连接已断开');

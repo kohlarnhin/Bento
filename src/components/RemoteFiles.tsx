@@ -2,10 +2,10 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExtern
 import { FileText, FolderOpen, Lock, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SftpEntry, SshHost } from '../types';
-import { isDisconnectedError } from '../lib/remoteHosts';
+import { isDisconnectedError, isPermissionError, isSudoExpired } from '../lib/remoteHosts';
 import { suggestsDownload, tabLabels } from '../lib/remoteEditor';
 import {
-  cancelClose, closeDoc, getDoc, getEditorsSnapshot, openRemoteFile, reloadDoc, requestCloseDoc, saveDoc, setActiveEditor, subscribeEditors,
+  cancelClose, closeDoc, getDoc, getEditorsSnapshot, openRemoteFile, reloadDoc, requestCloseDoc, saveDoc, setActiveEditor, setDocSudo, subscribeEditors,
 } from '../lib/remoteEditors';
 import type { RemoteEditorHandle } from './RemoteEditor';
 import { SftpBrowser, type SftpControls, type SftpPhase } from './SftpBrowser';
@@ -44,20 +44,30 @@ export function RemoteFiles({ host, active }: { host: SshHost; active: boolean }
       ? { message: '正在连接服务器', onReconnect: () => {}, busy: true } : undefined;
 
   const openFile = useCallback(async (entry: SftpEntry) => {
-    const result = await openRemoteFile(host, entry.path);
+    const sudo = controls.current?.sudo() ?? false;
+    const result = await openRemoteFile(host, entry.path, sudo);
     if (result.ok || !mounted.current) return;
     const error = result.error;
     if (isDisconnectedError(error)) { controls.current?.markDisconnected(String(error)); return; }
+    if (!sudo && isPermissionError(error)) {
+      toast.error('需要管理员权限', {
+        description: `无法打开「${entry.name}」：${error}`,
+        action: { label: '使用 sudo', onClick: () => { void controls.current?.requestSudo().then(ok => { if (ok) void openFile(entry); }); } },
+      });
+      return;
+    }
     toast.error(`无法打开「${entry.name}」`, {
       description: String(error),
       action: suggestsDownload(error) ? { label: '下载', onClick: () => controls.current?.download(entry) } : undefined,
     });
   }, [host]);
 
-  const save = useCallback(async (id: string, force = false, thenClose = false) => {
+  const save = useCallback(async (id: string, force = false, thenClose = false): Promise<void> => {
     const doc = getDoc(id);
     if (!doc || doc.saving) return;
     if (doc.readonly) { toast.error('这个文件是只读的，无法保存'); return; }
+    // Every write as root is confirmed on its own.
+    if (doc.sudo && !(await controls.current?.confirmWrite('保存', [doc.path]))) return;
     setBusy(true);
     try {
       const outcome = await saveDoc(id, force);
@@ -66,7 +76,12 @@ export function RemoteFiles({ host, active }: { host: SshHost; active: boolean }
       if (thenClose) closeDoc(id);
     } catch (error) {
       if (isDisconnectedError(error)) controls.current?.markDisconnected(String(error));
-      toast.error(`保存「${doc.name}」失败`, { description: String(error) });
+      const retryAsRoot = (label: string) => ({ label, onClick: () => {
+        void controls.current?.requestSudo().then(ok => { if (!ok || !getDoc(id)) return; setDocSudo(id, true); void save(id, force, thenClose); });
+      } });
+      if (doc.sudo && isSudoExpired(error)) toast.error(`保存「${doc.name}」失败`, { description: String(error), action: retryAsRoot('重新开启 sudo') });
+      else if (!doc.sudo && isPermissionError(error)) toast.error('需要管理员权限', { description: `保存「${doc.name}」失败：${error}`, action: retryAsRoot('使用 sudo 保存') });
+      else toast.error(`保存「${doc.name}」失败`, { description: String(error) });
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -93,6 +108,14 @@ export function RemoteFiles({ host, active }: { host: SshHost; active: boolean }
       if (mounted.current) setBusy(false);
     }
   }, []);
+
+  /** A read-only file: turn on sudo mode and reopen it as root. */
+  const editAsRoot = async (id: string) => {
+    if (!(await controls.current?.requestSudo()) || !getDoc(id)) return;
+    setDocSudo(id, true);
+    await reload(id);
+    if (getDoc(id)?.readonly) setDocSudo(id, false);
+  };
 
   const requestClose = (id: string) => {
     const doc = getDoc(id);
@@ -125,7 +148,8 @@ export function RemoteFiles({ host, active }: { host: SshHost; active: boolean }
     {activeDoc && <Suspense fallback={<div className="remote-editor" aria-busy="true" />}><RemoteEditor key={activeDoc.id} ref={editor} doc={activeDoc} active={active}
       offline={activeDoc.phase === 'ready' ? offline : undefined}
       onSave={() => { void save(activeDoc.id); }}
-      onReload={() => { if (activeDoc.dirty) setPending({ kind: 'reload', id: activeDoc.id }); else void reload(activeDoc.id); }} /></Suspense>}
+      onReload={() => { if (activeDoc.dirty) setPending({ kind: 'reload', id: activeDoc.id }); else void reload(activeDoc.id); }}
+      onSudo={activeDoc.sudo ? undefined : () => { void editAsRoot(activeDoc.id); }} /></Suspense>}
 
     <MotionPresence>{closing && !pending && <Dialog open onOpenChange={open => { if (!open && !busy) cancelClose(); }}>
       <DialogContent className="max-w-sm" hideClose={busy} data-editor-close-confirm>

@@ -83,6 +83,17 @@ impl RemoteSession {
     }
 }
 
+/// sudo commands run on exec channels of the same connection.
+impl super::sudo::Opener for RemoteSession {
+    async fn open(&self, command: String) -> Result<russh::Channel<client::Msg>, String> {
+        let gone = || format!("{DISCONNECTED}，请重新连接");
+        let channel = self.handle.channel_open_session().await
+            .map_err(|error| if self.handle.is_closed() { gone() } else { format!("无法在服务器上执行 sudo：{error}") })?;
+        channel.exec(true, command).await.map_err(|_| gone())?;
+        Ok(channel)
+    }
+}
+
 #[derive(Debug)]
 enum Verdict {
     Unknown { key_type: String, fingerprint: String },
@@ -404,7 +415,7 @@ pub fn describe(error: &SftpError) -> String {
     match error {
         SftpError::Status(status) => match status.status_code {
             StatusCode::NoSuchFile => "文件或目录不存在，可能已被删除或改名".into(),
-            StatusCode::PermissionDenied => "权限不足：当前用户无权执行此操作".into(),
+            StatusCode::PermissionDenied => PERMISSION_DENIED.into(),
             StatusCode::OpUnsupported => "服务器不支持此操作".into(),
             StatusCode::NoConnection | StatusCode::ConnectionLost => format!("{DISCONNECTED}，请重新连接"),
             StatusCode::Failure if status.error_message.trim().is_empty() || status.error_message == "Failure" =>
@@ -420,6 +431,9 @@ pub fn describe(error: &SftpError) -> String {
 pub fn is_disconnected(message: &str) -> bool {
     message.starts_with(DISCONNECTED)
 }
+
+/// The SFTP permission error; the file view offers sudo when it sees this prefix.
+pub const PERMISSION_DENIED: &str = "权限不足：当前用户无权执行此操作";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -440,6 +454,36 @@ pub struct Entry {
 pub struct Listing {
     pub path: String,
     pub entries: Vec<Entry>,
+}
+
+/// `~` and `~/…` typed in the path bar, relative to the login directory.
+pub fn expand_remote_home(path: &str, home: &str) -> String {
+    let path = path.trim();
+    match path.strip_prefix('~') {
+        Some("") => home.to_string(),
+        Some(rest) if rest.starts_with('/') => join(home.trim_end_matches('/'), rest.trim_start_matches('/')),
+        _ => path.to_string(),
+    }
+}
+
+/// A path typed into the path bar: absolute, or starting with `~`.
+pub fn validate_typed_path(path: &str) -> Result<&str, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("请输入路径".into());
+    }
+    if !(path.starts_with('/') || path == "~" || path.starts_with("~/")) {
+        return Err("请输入以 / 或 ~ 开头的完整路径".into());
+    }
+    if path.contains('\0') {
+        return Err("路径无效".into());
+    }
+    Ok(path)
+}
+
+/// Folders first, then by name ignoring case.
+pub fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_by(|a, b| (a.kind != "dir").cmp(&(b.kind != "dir")).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
 }
 
 /// Joins a remote directory and a name with exactly one `/`.
@@ -474,6 +518,11 @@ fn kind_of(file_type: FileType) -> &'static str {
 pub async fn list(sftp: &SftpSession, path: &str) -> Result<Listing, String> {
     let path = if path.trim().is_empty() { "." } else { path };
     let canonical = sftp.canonicalize(path).await.map_err(|error| describe(&error))?.to_string();
+    if let Ok(metadata) = sftp.metadata(canonical.as_str()).await {
+        if metadata.permissions.is_some() && metadata.file_type() != FileType::Dir {
+            return Err(format!("「{canonical}」不是文件夹"));
+        }
+    }
     let mut entries = Vec::new();
     for entry in sftp.read_dir(canonical.as_str()).await.map_err(|error| describe(&error))? {
         let name = entry.file_name().to_string();
@@ -498,7 +547,7 @@ pub async fn list(sftp: &SftpSession, path: &str) -> Result<Listing, String> {
         }
         entries.push(item);
     }
-    entries.sort_by(|a, b| (a.kind != "dir").cmp(&(b.kind != "dir")).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    sort_entries(&mut entries);
     Ok(Listing { path: canonical, entries })
 }
 
@@ -511,14 +560,18 @@ pub async fn mkdir(sftp: &SftpSession, dir: &str, name: &str) -> Result<String, 
     Ok(path)
 }
 
-pub async fn rename(sftp: &SftpSession, from: &str, new_name: &str) -> Result<String, String> {
-    let name = validate_name(new_name)?;
-    let parent = match from.trim_end_matches('/').rsplit_once('/') {
+/// The directory holding `path`.
+pub fn parent_dir(path: &str) -> &str {
+    match path.trim_end_matches('/').rsplit_once('/') {
         Some(("", _)) => "/",
         Some((parent, _)) => parent,
         None => ".",
-    };
-    let to = join(parent, name);
+    }
+}
+
+pub async fn rename(sftp: &SftpSession, from: &str, new_name: &str) -> Result<String, String> {
+    let name = validate_name(new_name)?;
+    let to = join(parent_dir(from), name);
     if to == from {
         return Ok(to);
     }
@@ -573,7 +626,7 @@ impl<'a> Progress<'a> {
         Self { total: None, report: Box::new(report), last: None }
     }
 
-    fn update(&mut self, done: u64, force: bool) {
+    pub fn update(&mut self, done: u64, force: bool) {
         if force || self.last.is_none_or(|at| at.elapsed() >= Duration::from_millis(150)) {
             self.last = Some(Instant::now());
             (self.report)(done, self.total);
@@ -583,7 +636,7 @@ impl<'a> Progress<'a> {
 
 pub const CANCELLED: &str = "已取消";
 
-fn partial_path(local: &Path) -> PathBuf {
+pub fn partial_path(local: &Path) -> PathBuf {
     let name = local.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
     local.with_file_name(format!(".{name}.bento-download"))
 }
@@ -700,6 +753,20 @@ mod tests {
         assert!(is_disconnected(&describe(&SftpError::IO("broken pipe".into()))));
         assert!(is_disconnected(&describe(&status(StatusCode::ConnectionLost, ""))));
         assert!(!is_disconnected(&describe(&SftpError::Timeout)));
+    }
+
+    #[test]
+    fn typed_paths_expand_home() {
+        assert_eq!(expand_remote_home("~", "/home/u"), "/home/u");
+        assert_eq!(expand_remote_home("~/", "/home/u"), "/home/u/");
+        assert_eq!(expand_remote_home(" ~/logs/a ", "/home/u/"), "/home/u/logs/a");
+        assert_eq!(expand_remote_home("/etc", "/home/u"), "/etc");
+        assert_eq!(expand_remote_home("~other", "/home/u"), "~other");
+        assert!(validate_typed_path("etc").is_err());
+        assert!(validate_typed_path("  ").is_err());
+        assert!(validate_typed_path("~other").is_err());
+        assert_eq!(validate_typed_path(" /var/log ").unwrap(), "/var/log");
+        assert!(PERMISSION_DENIED.starts_with("权限不足"));
     }
 
     #[test]

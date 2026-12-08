@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   baseName, breadcrumbs, chooseExisting, emptyHostDraft, formatMode, formatModified, formatSize, hostSections, hostTarget, hostToDraft,
-  importButtonLabel, importCounts, importSummary, isDisconnectedError, isRemoteTerminal, joinRemote, parentPath, parsePort, remoteTerminalId, termiusStats, transferPercent,
+  importButtonLabel, importCounts, importSummary, isDisconnectedError, isPermissionError, isRemoteTerminal, isSudoExpired, sudoWriteTitle,
+  validateTypedPath, joinRemote, parentPath, parsePort, remoteTerminalId, termiusStats, transferPercent,
   uploadConflicts, validateEntryName, validateHostDraft, visibleEntries,
 } from '../src/lib/remoteHosts.ts';
 
@@ -115,4 +116,18 @@ test('Imports count new and updated hosts and can pick every saved one at once',
   assert.equal(importSummary({ added: [], updated: hosts(1) }), '已更新 1 台主机');
   assert.equal(importSummary({ added: hosts(1), updated: hosts(2) }), '已导入 1 台，更新 2 台主机');
   assert.equal(importSummary({ added: [], updated: [] }), '没有需要导入的主机');
+});
+
+test('The path bar takes absolute and ~ paths; permission errors offer sudo', () => {
+  assert.equal(validateTypedPath('/var/log'), null);
+  assert.equal(validateTypedPath('  ~/app '), null);
+  assert.equal(validateTypedPath('~'), null);
+  assert.equal(validateTypedPath(''), '请输入路径');
+  assert.equal(validateTypedPath('etc/nginx'), '请输入以 / 或 ~ 开头的完整路径');
+  assert.equal(validateTypedPath('~root'), '请输入以 / 或 ~ 开头的完整路径');
+  assert.ok(isPermissionError('权限不足：当前用户无权执行此操作'));
+  assert.ok(!isPermissionError('以 root 身份执行也被拒绝'));
+  assert.ok(isSudoExpired('sudo 模式已失效（连接已重连或已关闭 sudo 模式），请重新开启'));
+  assert.equal(sudoWriteTitle('删除', 1), '以 root 身份删除？');
+  assert.equal(sudoWriteTitle('上传', 3), '以 root 身份上传 3 项？');
 });

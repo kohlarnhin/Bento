@@ -8,6 +8,7 @@ pub mod known_hosts;
 pub mod sftp;
 pub mod ssh_args;
 pub mod ssh_config;
+pub mod sudo;
 pub mod termius;
 pub mod text;
 
@@ -83,6 +84,20 @@ pub struct RemoteState {
     /// The Termius profile read for the import dialog, secrets included; dropped once imported
     /// or when the dialog closes.
     termius: Mutex<Option<TermiusSession>>,
+    /// Hosts whose file view is in sudo mode, tied to the connection it was turned on for.
+    sudo: Mutex<HashMap<String, SudoGrant>>,
+    /// sudo passwords the user chose to remember for this run (never written to disk).
+    sudo_passwords: Mutex<HashMap<String, String>>,
+}
+
+struct SudoGrant {
+    auth: sudo::Auth,
+    /// The connection sudo was confirmed on; a new connection needs a new confirmation.
+    session: usize,
+}
+
+fn session_key(session: &Arc<sftp::RemoteSession>) -> usize {
+    Arc::as_ptr(session) as usize
 }
 
 struct TermiusSession {
@@ -116,13 +131,23 @@ impl RemoteState {
     }
 
     async fn disconnect(&self, id: &str) {
+        lock(&self.sudo).remove(id);
         if let Some(session) = self.sessions.lock().await.remove(id) {
             session.close().await;
         }
     }
 
+    /// The sudo authorisation for this host's current connection, when sudo mode is on.
+    fn sudo_auth(&self, id: &str, session: &Arc<sftp::RemoteSession>) -> Result<sudo::Auth, String> {
+        match lock(&self.sudo).get(id) {
+            Some(grant) if grant.session == session_key(session) => Ok(grant.auth.clone()),
+            _ => Err(SUDO_EXPIRED.into()),
+        }
+    }
+
     fn forget(&self, id: &str) {
         lock(&self.secrets).remove(id);
+        lock(&self.sudo_passwords).remove(id);
     }
 }
 
@@ -484,6 +509,7 @@ pub async fn sftp_connect(
         sftp::Outcome::Connected(session) => {
             lock(&state.secrets).insert(host_id.clone(), session.secrets.clone());
             let home = session.home.clone();
+            lock(&state.sudo).remove(&host_id);
             if let Some(previous) = state.sessions.lock().await.insert(host_id, Arc::new(session)) {
                 previous.close().await;
             }
@@ -505,48 +531,159 @@ pub async fn sftp_disconnect(state: State<'_, RemoteState>, host_id: String) -> 
     Ok(())
 }
 
+/// Shown when a sudo operation arrives after sudo mode ended (reconnected, or turned off).
+const SUDO_EXPIRED: &str = "sudo 模式已失效（连接已重连或已关闭 sudo 模式），请重新开启";
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum SudoBegin {
+    Ready,
+    /// sudo needs a password that was not given or did not work.
+    Password { message: Option<String> },
+}
+
+/// Turns on sudo mode for the host's file view (after the user confirmed it). Tries, in order:
+/// no password (NOPASSWD), the typed password, one remembered for this run, the password saved
+/// in the keychain, and the login password of this connection.
 #[tauri::command]
-pub async fn sftp_list(state: State<'_, RemoteState>, host_id: String, path: String) -> Result<sftp::Listing, String> {
+pub async fn sftp_sudo_begin(
+    state: State<'_, RemoteState>, host_id: String, password: Option<String>, remember: Option<bool>,
+) -> Result<SudoBegin, String> {
     let session = state.session(&host_id).await?;
-    let result = sftp::list(&session.sftp, &path).await;
+    let check = |auth: sudo::Auth| {
+        let session = session.clone();
+        async move { sudo::Sudo { opener: session.as_ref(), auth }.check().await }
+    };
+    let grant = |auth: sudo::Auth| {
+        lock(&state.sudo).insert(host_id.clone(), SudoGrant { auth, session: session_key(&session) });
+        Ok(SudoBegin::Ready)
+    };
+    match check(sudo::Auth::NoPassword).await {
+        Ok(()) => return grant(sudo::Auth::NoPassword),
+        Err(sudo::Failure::Password) => {}
+        Err(sudo::Failure::Other(message)) if sftp::is_disconnected(&message) => return state.checked(&host_id, Err(message)).await,
+        Err(failure) => return Err(failure.message()),
+    }
+    let typed = password.filter(|password| !password.is_empty());
+    let candidates: Vec<String> = match &typed {
+        Some(password) => vec![password.clone()],
+        None => {
+            let remembered = lock(&state.sudo_passwords).get(&host_id).cloned();
+            let saved = tauri::async_runtime::spawn_blocking({ let id = host_id.clone(); move || keychain::password(&id) })
+                .await.ok().flatten();
+            let login = lock(&state.secrets).get(&host_id).and_then(|secrets| secrets.password.clone());
+            let mut list = Vec::new();
+            for password in [remembered, saved, login].into_iter().flatten() {
+                if !list.contains(&password) {
+                    list.push(password);
+                }
+            }
+            list
+        }
+    };
+    for password in candidates {
+        match check(sudo::Auth::Password(password.clone())).await {
+            Ok(()) => {
+                if typed.is_some() && remember == Some(true) {
+                    lock(&state.sudo_passwords).insert(host_id.clone(), password.clone());
+                }
+                return grant(sudo::Auth::Password(password));
+            }
+            Err(sudo::Failure::Password) => {
+                if typed.is_none() {
+                    lock(&state.sudo_passwords).remove(&host_id);
+                }
+            }
+            Err(sudo::Failure::Other(message)) if sftp::is_disconnected(&message) => return state.checked(&host_id, Err(message)).await,
+            Err(failure) => return Err(failure.message()),
+        }
+    }
+    Ok(SudoBegin::Password { message: typed.map(|_| "sudo 密码不正确，请重试".to_string()) })
+}
+
+/// Turns sudo mode off (the user switched it off or the file view closed).
+#[tauri::command]
+pub fn sftp_sudo_end(state: State<'_, RemoteState>, host_id: String) {
+    lock(&state.sudo).remove(&host_id);
+}
+
+/// The session and, in sudo mode, the sudo authorisation for an operation.
+async fn operation(state: &RemoteState, host_id: &str, sudo: Option<bool>) -> Result<(Arc<sftp::RemoteSession>, Option<sudo::Auth>), String> {
+    let session = state.session(host_id).await?;
+    let auth = if sudo == Some(true) { Some(state.sudo_auth(host_id, &session)?) } else { None };
+    Ok((session, auth))
+}
+
+#[tauri::command]
+pub async fn sftp_list(state: State<'_, RemoteState>, host_id: String, path: String, sudo: Option<bool>) -> Result<sftp::Listing, String> {
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
+    let path = if matches!(path.trim(), "" | ".") { session.home.clone() } else { sftp::expand_remote_home(sftp::validate_typed_path(&path)?, &session.home) };
+    let result = match auth {
+        Some(auth) => sudo::Sudo { opener: session.as_ref(), auth }.list(&path).await,
+        None => sftp::list(&session.sftp, &path).await,
+    };
     state.checked(&host_id, result).await
 }
 
 #[tauri::command]
-pub async fn sftp_mkdir(state: State<'_, RemoteState>, host_id: String, dir: String, name: String) -> Result<String, String> {
-    let session = state.session(&host_id).await?;
-    let result = sftp::mkdir(&session.sftp, &dir, &name).await;
+pub async fn sftp_mkdir(state: State<'_, RemoteState>, host_id: String, dir: String, name: String, sudo: Option<bool>) -> Result<String, String> {
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
+    let result = match auth {
+        Some(auth) => async {
+            let path = sftp::join(&dir, sftp::validate_name(&name)?);
+            sudo::Sudo { opener: session.as_ref(), auth }.mkdir(&path).await.map(|_| path)
+        }.await,
+        None => sftp::mkdir(&session.sftp, &dir, &name).await,
+    };
     state.checked(&host_id, result).await
 }
 
 #[tauri::command]
-pub async fn sftp_rename(state: State<'_, RemoteState>, host_id: String, path: String, name: String) -> Result<String, String> {
-    let session = state.session(&host_id).await?;
-    let result = sftp::rename(&session.sftp, &path, &name).await;
+pub async fn sftp_rename(state: State<'_, RemoteState>, host_id: String, path: String, name: String, sudo: Option<bool>) -> Result<String, String> {
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
+    let result = match auth {
+        Some(auth) => async {
+            let to = sftp::join(sftp::parent_dir(&path), sftp::validate_name(&name)?);
+            if to == path {
+                return Ok(to);
+            }
+            sudo::Sudo { opener: session.as_ref(), auth }.rename(&path, &to).await.map(|_| to)
+        }.await,
+        None => sftp::rename(&session.sftp, &path, &name).await,
+    };
     state.checked(&host_id, result).await
 }
 
 #[tauri::command]
-pub async fn sftp_remove(state: State<'_, RemoteState>, host_id: String, path: String) -> Result<(), String> {
-    let session = state.session(&host_id).await?;
-    let result = sftp::remove(&session.sftp, &path).await;
+pub async fn sftp_remove(state: State<'_, RemoteState>, host_id: String, path: String, sudo: Option<bool>) -> Result<(), String> {
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
+    let result = match auth {
+        Some(auth) => sudo::Sudo { opener: session.as_ref(), auth }.remove(&path).await,
+        None => sftp::remove(&session.sftp, &path).await,
+    };
     state.checked(&host_id, result).await
 }
 
 #[tauri::command]
-pub async fn sftp_read_text(state: State<'_, RemoteState>, host_id: String, path: String) -> Result<edit::TextFile, String> {
-    let session = state.session(&host_id).await?;
-    let result = edit::open_text(&session.sftp, &path).await;
+pub async fn sftp_read_text(state: State<'_, RemoteState>, host_id: String, path: String, sudo: Option<bool>) -> Result<edit::TextFile, String> {
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
+    let result = match auth {
+        Some(auth) => edit::open_text_sudo(&sudo::Sudo { opener: session.as_ref(), auth }, &path).await,
+        None => edit::open_text(&session.sftp, &path).await,
+    };
     state.checked(&host_id, result).await
 }
 
 #[tauri::command]
 pub async fn sftp_write_text(
     state: State<'_, RemoteState>, host_id: String, path: String, text: String, eol: text::LineEnding, bom: bool,
-    expected: Option<edit::Version>,
+    expected: Option<edit::Version>, sudo: Option<bool>,
 ) -> Result<edit::SaveOutcome, String> {
-    let session = state.session(&host_id).await?;
-    let result = edit::save_text(&session.sftp, &path, &text, eol, bom, expected.as_ref()).await;
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
+    let result = match auth {
+        Some(auth) => edit::save_text_sudo(&sudo::Sudo { opener: session.as_ref(), auth }, &path, &text, eol, bom, expected.as_ref()).await,
+        None => edit::save_text(&session.sftp, &path, &text, eol, bom, expected.as_ref()).await,
+    };
     state.checked(&host_id, result).await
 }
 
@@ -600,27 +737,37 @@ fn progress<'a>(app: &'a AppHandle, host_id: &'a str, transfer_id: &'a str) -> s
 #[tauri::command]
 pub async fn sftp_download(
     app: AppHandle, state: State<'_, RemoteState>, host_id: String, transfer_id: String, remote: String, local: String,
+    sudo: Option<bool>,
 ) -> Result<u64, String> {
     let local = PathBuf::from(crate::expand_tilde(&local));
     if !local.is_absolute() || local.file_name().is_none() {
         return Err("请选择保存位置".into());
     }
-    let session = state.session(&host_id).await?;
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
     let (_guard, cancel) = start_transfer(&state, &transfer_id)?;
-    let result = sftp::download(&session.sftp, &remote, &local, &cancel, &mut progress(&app, &host_id, &transfer_id)).await;
+    let mut progress = progress(&app, &host_id, &transfer_id);
+    let result = match auth {
+        Some(auth) => sudo::Sudo { opener: session.as_ref(), auth }.download(&remote, &local, &cancel, &mut progress).await,
+        None => sftp::download(&session.sftp, &remote, &local, &cancel, &mut progress).await,
+    };
     state.checked(&host_id, result).await
 }
 
 #[tauri::command]
 pub async fn sftp_upload(
     app: AppHandle, state: State<'_, RemoteState>, host_id: String, transfer_id: String, local: String, remote_dir: String,
+    sudo: Option<bool>,
 ) -> Result<String, String> {
     let local = PathBuf::from(crate::expand_tilde(&local));
     let name = local.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or("请选择要上传的文件")?;
     let remote = sftp::join(&remote_dir, sftp::validate_name(&name)?);
-    let session = state.session(&host_id).await?;
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
     let (_guard, cancel) = start_transfer(&state, &transfer_id)?;
-    let result = sftp::upload(&session.sftp, &local, &remote, &cancel, &mut progress(&app, &host_id, &transfer_id)).await;
+    let mut progress = progress(&app, &host_id, &transfer_id);
+    let result = match auth {
+        Some(auth) => sudo::Sudo { opener: session.as_ref(), auth }.upload(&local, &remote, &cancel, &mut progress).await,
+        None => sftp::upload(&session.sftp, &local, &remote, &cancel, &mut progress).await,
+    };
     state.checked(&host_id, result.map(|_| remote)).await
 }
 

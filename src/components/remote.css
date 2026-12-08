@@ -21,6 +21,49 @@
 .sftp-crumb:hover { background: var(--h1-hover); color: hsl(var(--foreground)); }
 .sftp-crumb[aria-current] { color: hsl(var(--foreground)); font-weight: 600; }
 .sftp-crumb-separator { width: 12px; height: 12px; flex: none; color: #c7c7cc; }
+.sftp-path-go { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 24px; height: 24px; margin-left: 2px; border-radius: 6px; color: var(--h1-label); opacity: .65; }
+.sftp-path-go:hover, .sftp-path-go:focus-visible { background: var(--h1-hover); color: hsl(var(--foreground)); opacity: 1; }
+.sftp-path-go svg { width: 14px; height: 14px; }
+.sftp-path-edit { position: relative; display: flex; flex: 1; min-width: 0; flex-direction: column; }
+.sftp-path-input { height: 30px; font: 12.5px var(--font-mono); }
+.sftp-path-error {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: hsl(var(--background));
+  box-shadow: 0 0 0 1px var(--hairline-control), 0 6px 18px rgb(0 0 0 / .12);
+  color: hsl(var(--destructive));
+  font-size: 12px;
+}
+.sftp-path-sudo { flex: none; margin-left: auto; padding: 2px 8px; border-radius: 6px; background: color-mix(in srgb, var(--sftp-sudo) 14%, transparent); color: var(--sftp-sudo); font-weight: 600; }
+/* sudo mode is shown in orange next to the path and on its toggle. */
+.sftp-browser { --sftp-sudo: #c2410c; }
+.dark .sftp-browser, .dark [data-sftp-sudo], .dark [data-sftp-sudo-write] { --sftp-sudo: #fb923c; }
+[data-sftp-sudo], [data-sftp-sudo-write] { --sftp-sudo: #c2410c; }
+.sftp-sudo-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sftp-sudo) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sftp-sudo) 35%, transparent);
+  color: var(--sftp-sudo);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.sftp-sudo-badge svg { width: 12px; height: 12px; }
+.sftp-sudo-toggle[data-active] { background: color-mix(in srgb, var(--sftp-sudo) 14%, transparent); color: var(--sftp-sudo); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sftp-sudo) 40%, transparent); }
+.remote-editor-badge[data-tone="sudo"] { background: color-mix(in srgb, #c2410c 14%, transparent); color: #c2410c; font-weight: 600; }
+.dark .remote-editor-badge[data-tone="sudo"] { background: color-mix(in srgb, #fb923c 16%, transparent); color: #fb923c; }
 .sftp-hidden-toggle { display: flex; flex: none; align-items: center; gap: 7px; color: var(--h1-label); font-size: 12px; }
 .sftp-hidden-toggle .h1-switch { transform: scale(.8); transform-origin: right center; }
 

@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { EditorView } from '@codemirror/view';
 import { openSearchPanel } from '@codemirror/search';
-import { Lock, RefreshCw, Save, Search, TriangleAlert } from 'lucide-react';
+import { Lock, RefreshCw, Save, Search, ShieldAlert, TriangleAlert } from 'lucide-react';
 import { cursorLabel, encodingLabel, eolLabel, languageLabels } from '../lib/remoteEditor';
 import { getLive, markLanguageLoaded, markReloaded, rememberScroll, updateLiveState, type RemoteDoc, type RemoteTextFile } from '../lib/remoteEditors';
 import { loadLanguage, readOnlyExtension, SAVE_EVENT } from '../lib/remoteEditorSetup';
@@ -22,9 +22,11 @@ interface Props {
   offline?: { message: string; onReconnect: () => void; busy: boolean };
   onSave: () => void;
   onReload: () => void;
+  /** Reopens a read-only file as root (asks to turn on sudo mode first). */
+  onSudo?: () => void;
 }
 
-export const RemoteEditor = forwardRef<RemoteEditorHandle, Props>(function RemoteEditor({ doc, active, offline, onSave, onReload }, ref) {
+export const RemoteEditor = forwardRef<RemoteEditorHandle, Props>(function RemoteEditor({ doc, active, offline, onSave, onReload, onSudo }, ref) {
   const container = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const [cursor, setCursor] = useState({ line: 1, column: 1, selected: 0 });
@@ -100,6 +102,7 @@ export const RemoteEditor = forwardRef<RemoteEditorHandle, Props>(function Remot
     <div className="remote-editor-toolbar">
       <span className="remote-editor-path" title={doc.path} dir="rtl"><bdi>{doc.path}</bdi></span>
       {doc.readonly && <span className="remote-editor-badge" data-tone="readonly"><Lock aria-hidden="true" />只读</span>}
+      {doc.sudo && <span className="remote-editor-badge" data-tone="sudo" title="以 root 身份读取，保存前会再次确认" data-editor-sudo><ShieldAlert aria-hidden="true" />sudo</span>}
       <ActionTooltip label="查找和替换 (⌘F)"><Button variant="outline" size="icon-sm" aria-label="查找和替换" disabled={!ready}
         onClick={() => { const editor = view.current; if (editor) { openSearchPanel(editor); } }} data-editor-find><Search /></Button></ActionTooltip>
       <ActionTooltip label="从服务器重新载入"><Button variant="outline" size="icon-sm" aria-label="从服务器重新载入" disabled={!ready || doc.saving || !!offline}
@@ -112,7 +115,8 @@ export const RemoteEditor = forwardRef<RemoteEditorHandle, Props>(function Remot
       <Button size="sm" variant="outline" disabled={offline.busy} onClick={offline.onReconnect}>{offline.busy ? '连接中…' : '重新连接'}</Button>
     </div>}
     {doc.readonly && !offline && <div className="remote-editor-banner" data-tone="info" data-editor-readonly>
-      <Lock aria-hidden="true" /><span>当前用户没有这个文件的写权限，只能查看。</span>
+      <Lock aria-hidden="true" /><span className="min-w-0 flex-1">当前用户没有这个文件的写权限，只能查看。</span>
+      {onSudo && <Button size="sm" variant="outline" className="gap-1.5" onClick={onSudo} data-editor-use-sudo><ShieldAlert />使用 sudo 编辑</Button>}
     </div>}
     <div className="h1-group remote-editor-surface">
       {ready ? <div ref={container} className="remote-editor-host" />

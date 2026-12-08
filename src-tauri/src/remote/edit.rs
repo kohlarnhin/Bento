@@ -8,6 +8,7 @@
 //! or the server has no atomic rename) it falls back to rewriting the file in place.
 
 use super::sftp::{describe, is_disconnected};
+use super::sudo::{Opener, Sudo};
 use super::text::{self, LineEnding, MAX_EDIT_BYTES};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::SftpSession;
@@ -253,6 +254,42 @@ pub async fn save_text(
         version: Version { size: data.len() as u64, modified, hash: text::fingerprint(&data) },
         atomic,
     })
+}
+
+/// Opens a file as root (sudo mode). The editor can always save it; its version has no time,
+/// so a later save compares the content.
+pub async fn open_text_sudo<O: Opener + Sync>(sudo: &Sudo<'_, O>, path: &str) -> Result<TextFile, String> {
+    let bytes = sudo.read(path).await?;
+    let decoded = text::decode(&bytes)?;
+    Ok(TextFile {
+        path: path.to_string(),
+        text: decoded.text,
+        eol: decoded.eol,
+        mixed_eol: decoded.mixed_eol,
+        bom: decoded.bom,
+        readonly: false,
+        permissions: None,
+        version: Version { size: bytes.len() as u64, modified: None, hash: text::fingerprint(&bytes) },
+    })
+}
+
+/// Saves as root with `sudo tee`, which rewrites the file in place and so keeps its owner, mode
+/// and symlinks. A file changed or deleted since `expected` is reported as a conflict.
+pub async fn save_text_sudo<O: Opener + Sync>(
+    sudo: &Sudo<'_, O>, path: &str, text: &str, eol: LineEnding, bom: bool, expected: Option<&Version>,
+) -> Result<SaveOutcome, String> {
+    if let Some(expected) = expected {
+        if !sudo.exists(path).await? {
+            return Ok(SaveOutcome::Conflict { deleted: true });
+        }
+        let current = sudo.read(path).await?;
+        if current.len() as u64 != expected.size || text::fingerprint(&current) != expected.hash {
+            return Ok(SaveOutcome::Conflict { deleted: false });
+        }
+    }
+    let data = text::encode(text, eol, bom);
+    sudo.write(path, &data).await?;
+    Ok(SaveOutcome::Saved { version: Version { size: data.len() as u64, modified: None, hash: text::fingerprint(&data) }, atomic: false })
 }
 
 #[cfg(test)]
