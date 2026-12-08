@@ -14,6 +14,12 @@
 //! The first read after upgrading moves the old per-host items into the vault and deletes them
 //! ([`Vault::load`]): macOS asks once for each old item, one time only. An item the person
 //! declines is kept and tried again on a later run; a secret is never dropped.
+//!
+//! Since v0.7.2 the vault item itself is read and written through `bento-keychain-helper`
+//! ([`Routed`], keychain_helper.rs), a small program shipped unchanged in every Bento, so its
+//! cdhash and the 「始终允许」 given to it survive updates. When the helper is missing (a dev
+//! build), is not the pinned build, or refuses this Bento, Bento uses the keychain directly as
+//! before. The old per-host items are only ever read directly: the helper serves one item.
 
 use std::collections::BTreeMap;
 
@@ -35,6 +41,21 @@ pub trait Store {
     fn get(&self, account: &str) -> Result<Option<String>, String>;
     fn set(&self, account: &str, secret: &str) -> Result<(), String>;
     fn delete(&self, account: &str) -> Result<(), String>;
+}
+
+impl<S: Store + ?Sized> Store for &S {
+    fn accounts(&self) -> Result<Vec<String>, String> {
+        (**self).accounts()
+    }
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        (**self).get(account)
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+        (**self).set(account, secret)
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        (**self).delete(account)
+    }
 }
 
 /// The vault for this run: read from the keychain the first time a secret is needed, then
@@ -169,6 +190,86 @@ fn write(store: &impl Store, secrets: &BTreeMap<String, String>) -> Result<(), S
     }
     let text = serde_json::to_string(secrets).map_err(|err| format!("保存到钥匙串失败：{err}"))?;
     store.set(VAULT_ACCOUNT, &text)
+}
+
+/// Why the keychain helper gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperError {
+    /// The helper could not be used (missing, not the pinned build, refused this Bento, did not
+    /// start or answer its handshake). No keychain prompt was shown: use the keychain directly.
+    Unavailable(String),
+    /// The keychain answered with an error (declined, locked, ...), or the helper stopped while
+    /// a prompt may have been on screen. Reported as is: trying again directly would ask again.
+    Keychain(String),
+}
+
+/// The vault item ([`SERVICE`] / [`VAULT_ACCOUNT`]) as the keychain helper serves it.
+pub trait VaultHelper {
+    fn read(&self) -> Result<Option<Vec<u8>>, HelperError>;
+    fn write(&self, data: &[u8]) -> Result<(), HelperError>;
+    fn delete(&self) -> Result<(), HelperError>;
+}
+
+/// The vault item through the helper while it works; everything else (listing attributes, the
+/// old per-host items) and everything after the helper turns out unusable goes to `direct`.
+pub struct Routed<H, D> {
+    helper: Option<H>,
+    direct: D,
+    off: std::sync::atomic::AtomicBool,
+}
+
+impl<H: VaultHelper, D: Store> Routed<H, D> {
+    pub fn new(helper: Option<H>, direct: D) -> Self {
+        Routed { helper, direct, off: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Whether the vault item still goes through the helper this run.
+    pub fn uses_helper(&self) -> bool {
+        self.helper.is_some() && !self.off.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Runs `call` on the helper; `None` means: do it directly (helper absent or just given up).
+    fn via_helper<T>(&self, account: &str, call: impl FnOnce(&H) -> Result<T, HelperError>) -> Option<Result<T, String>> {
+        if account != VAULT_ACCOUNT || !self.uses_helper() {
+            return None;
+        }
+        match call(self.helper.as_ref()?) {
+            Ok(value) => Some(Ok(value)),
+            Err(HelperError::Keychain(message)) => Some(Err(message)),
+            Err(HelperError::Unavailable(reason)) => {
+                self.off.store(true, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("[keychain] 钥匙串小助手不可用，本次运行改为直接访问钥匙串：{reason}");
+                None
+            }
+        }
+    }
+}
+
+impl<H: VaultHelper, D: Store> Store for Routed<H, D> {
+    fn accounts(&self) -> Result<Vec<String>, String> {
+        self.direct.accounts()
+    }
+
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        match self.via_helper(account, |helper| helper.read()) {
+            Some(read) => read.map(|data| data.and_then(|bytes| String::from_utf8(bytes).ok())),
+            None => self.direct.get(account),
+        }
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+        match self.via_helper(account, |helper| helper.write(secret.as_bytes())) {
+            Some(result) => result,
+            None => self.direct.set(account, secret),
+        }
+    }
+
+    fn delete(&self, account: &str) -> Result<(), String> {
+        match self.via_helper(account, |helper| helper.delete()) {
+            Some(result) => result,
+            None => self.direct.delete(account),
+        }
+    }
 }
 
 /// The login keychain.
@@ -403,6 +504,125 @@ mod tests {
         assert_eq!(store.vault(), BTreeMap::from([("h2".into(), "pw2".into())]));
         vault.forget_host(&store, "h2").unwrap();
         assert!(!store.items.borrow().contains_key(VAULT_ACCOUNT), "an empty vault removes its item");
+    }
+
+    /// A keychain helper in memory, serving the vault item of a [`Memory`] keychain.
+    struct FakeHelper<'a> {
+        keychain: &'a Memory,
+        calls: RefCell<Vec<&'static str>>,
+        fail: RefCell<Option<HelperError>>,
+    }
+
+    impl<'a> FakeHelper<'a> {
+        fn new(keychain: &'a Memory) -> Self {
+            FakeHelper { keychain, calls: RefCell::new(Vec::new()), fail: RefCell::new(None) }
+        }
+        fn answer<T>(&self, call: &'static str, run: impl FnOnce() -> T) -> Result<T, HelperError> {
+            self.calls.borrow_mut().push(call);
+            match self.fail.borrow().clone() {
+                Some(err) => Err(err),
+                None => Ok(run()),
+            }
+        }
+    }
+
+    impl VaultHelper for &FakeHelper<'_> {
+        fn read(&self) -> Result<Option<Vec<u8>>, HelperError> {
+            self.answer("read", || self.keychain.items.borrow().get(VAULT_ACCOUNT).map(|text| text.clone().into_bytes()))
+        }
+        fn write(&self, data: &[u8]) -> Result<(), HelperError> {
+            self.answer("write", || {
+                self.keychain.items.borrow_mut().insert(VAULT_ACCOUNT.into(), String::from_utf8(data.to_vec()).unwrap());
+            })
+        }
+        fn delete(&self) -> Result<(), HelperError> {
+            self.answer("delete", || {
+                self.keychain.items.borrow_mut().remove(VAULT_ACCOUNT);
+            })
+        }
+    }
+
+    #[test]
+    fn the_vault_item_goes_through_the_helper() {
+        let keychain = Memory::with(&[(VAULT_ACCOUNT, r#"{"h1":"pw1"}"#)]);
+        let helper = FakeHelper::new(&keychain);
+        let store = Routed::new(Some(&helper), &keychain);
+        let mut vault = Vault::default();
+        assert!(vault.may_have(&store, "h1"), "existence still comes from attributes");
+        assert_eq!(vault.secret(&store, "h1").as_deref(), Some("pw1"));
+        assert!(keychain.reads.borrow().is_empty(), "Bento itself read no secret data");
+        vault.update(&store, &[("h2".into(), Some("pw2".into()))]).unwrap();
+        vault.forget_host(&store, "h1").unwrap();
+        vault.forget_host(&store, "h2").unwrap();
+        assert_eq!(*helper.calls.borrow(), vec!["read", "write", "write", "delete"]);
+        assert_eq!(*keychain.writes.borrow(), 0, "no direct writes");
+        assert!(keychain.items.borrow().is_empty());
+        assert!(store.uses_helper());
+    }
+
+    #[test]
+    fn old_per_host_items_are_read_directly_and_moved_through_the_helper() {
+        let keychain = Memory::with(&[("h1", "pw1"), ("h1#passphrase", "pp1")]);
+        let helper = FakeHelper::new(&keychain);
+        let store = Routed::new(Some(&helper), &keychain);
+        let mut vault = Vault::default();
+        assert_eq!(vault.secret(&store, "h1#passphrase").as_deref(), Some("pp1"));
+        assert_eq!(*keychain.reads.borrow(), vec!["h1".to_string(), "h1#passphrase".to_string()]);
+        assert_eq!(*helper.calls.borrow(), vec!["write"], "the vault is written by the helper");
+        assert_eq!(keychain.items.borrow().keys().cloned().collect::<Vec<_>>(), vec![VAULT_ACCOUNT.to_string()]);
+        assert_eq!(keychain.vault().len(), 2);
+    }
+
+    #[test]
+    fn an_unusable_helper_falls_back_for_the_rest_of_the_run() {
+        let keychain = Memory::with(&[(VAULT_ACCOUNT, r#"{"h1":"pw1"}"#)]);
+        let helper = FakeHelper::new(&keychain);
+        *helper.fail.borrow_mut() = Some(HelperError::Unavailable("not the pinned build".into()));
+        let store = Routed::new(Some(&helper), &keychain);
+        let mut vault = Vault::default();
+        assert_eq!(vault.secret(&store, "h1").as_deref(), Some("pw1"));
+        assert_eq!(*keychain.reads.borrow(), vec![VAULT_ACCOUNT.to_string()], "read directly instead");
+        assert!(!store.uses_helper());
+        vault.update(&store, &[("h2".into(), Some("pw2".into()))]).unwrap();
+        assert_eq!(*helper.calls.borrow(), vec!["read"], "the helper is not tried again this run");
+        assert_eq!(*keychain.writes.borrow(), 1);
+    }
+
+    #[test]
+    fn a_keychain_error_from_the_helper_is_not_retried_directly() {
+        let keychain = Memory::with(&[(VAULT_ACCOUNT, r#"{"h1":"pw1"}"#)]);
+        let helper = FakeHelper::new(&keychain);
+        *helper.fail.borrow_mut() = Some(HelperError::Keychain("读取钥匙串失败：用户取消".into()));
+        let store = Routed::new(Some(&helper), &keychain);
+        let mut vault = Vault::default();
+        assert_eq!(vault.secret(&store, "h1"), None);
+        assert!(keychain.reads.borrow().is_empty(), "declining the helper's prompt must not bring up Bento's own");
+        assert!(store.uses_helper(), "the helper stays in use");
+        assert_eq!(vault.secret(&store, "h1"), None);
+        assert_eq!(helper.calls.borrow().len(), 1, "declined once per run, as before");
+    }
+
+    #[test]
+    fn without_a_helper_everything_is_direct() {
+        let keychain = Memory::with(&[(VAULT_ACCOUNT, r#"{"h1":"pw1"}"#)]);
+        let store: Routed<&FakeHelper, &Memory> = Routed::new(None, &keychain);
+        let mut vault = Vault::default();
+        assert_eq!(vault.secret(&store, "h1").as_deref(), Some("pw1"));
+        assert_eq!(keychain.reads.borrow().len(), 1);
+        assert!(!store.uses_helper());
+    }
+
+    #[test]
+    fn helper_data_that_is_not_text_reads_as_nothing() {
+        let keychain = Memory::default();
+        struct Binary;
+        impl VaultHelper for Binary {
+            fn read(&self) -> Result<Option<Vec<u8>>, HelperError> { Ok(Some(vec![0xff, 0xfe])) }
+            fn write(&self, _: &[u8]) -> Result<(), HelperError> { Ok(()) }
+            fn delete(&self) -> Result<(), HelperError> { Ok(()) }
+        }
+        let store = Routed::new(Some(Binary), &keychain);
+        assert_eq!(store.get(VAULT_ACCOUNT), Ok(None));
     }
 
     #[test]

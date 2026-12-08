@@ -64,6 +64,9 @@ jobs:
       - name: Test release scripts
         run: node --test 'scripts/*.test.mjs'
 
+      - name: Check the pinned keychain helper
+        run: node scripts/keychain-helper-pin.mjs --check
+
   build-macos:
     needs: verify
     strategy:
@@ -171,6 +174,18 @@ jobs:
           retryAttempts: 2
           args: --target ${{ matrix.target }}
 
+      - name: Check and smoke-test the bundled keychain helper
+        env:
+          APP_TARGET: ${{ matrix.target }}
+          SIGNING_IDENTITY: ${{ steps.macos-signing.outputs.identity }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="src-tauri/target/${APP_TARGET}/release/bundle/macos/Bento.app"
+          # The helper must be the pinned bytes (Tauri copies it, never re-signs it).
+          bash keychain-helper/ci-verify.sh "$APP_PATH" "$SIGNING_IDENTITY"
+          bash keychain-helper/ci-smoke.sh "$APP_PATH/Contents/MacOS/bento-keychain-helper" "$SIGNING_IDENTITY"
+
       - name: Prepare macOS release files
         env:
           APP_VERSION: ${{ needs.verify.outputs.version }}
@@ -223,6 +238,7 @@ jobs:
               echo "::error::The app was not signed with the pinned certificate: $app"
               return 1
             fi
+            bash keychain-helper/ci-verify.sh "$app" "$SIGNING_IDENTITY"
             python3 - "$app" "$verification_dir/entitlements.plist" <<'PY'
           import plistlib
           import sys

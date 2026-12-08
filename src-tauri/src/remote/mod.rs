@@ -5,6 +5,7 @@ pub mod edit;
 pub mod host_key;
 pub mod hosts;
 pub mod keychain;
+pub mod keychain_helper;
 pub mod known_hosts;
 pub mod sftp;
 pub mod ssh_args;
@@ -254,22 +255,30 @@ pub async fn remote_terminal_trust_cancel(host_id: String) {
 
 /// The run's keychain vault (see keychain.rs) and the askpass socket that serves it.
 pub mod vault {
-    use super::{askpass, keychain, lock};
+    use super::{askpass, keychain, keychain_helper, lock};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, OnceLock};
 
     static VAULT: Mutex<keychain::Vault> = Mutex::new(keychain::Vault::EMPTY);
     static CHANNEL: OnceLock<Option<askpass::channel::Server>> = OnceLock::new();
 
-    fn with<T>(run: impl FnOnce(&mut keychain::Vault, &keychain::SystemStore) -> T) -> T {
-        let store = keychain::SystemStore;
+    /// The vault item through the bundled keychain helper when it is usable, else directly.
+    type Store = keychain::Routed<keychain_helper::Process, keychain::SystemStore>;
+
+    fn store() -> &'static Store {
+        static STORE: OnceLock<Store> = OnceLock::new();
+        STORE.get_or_init(|| keychain::Routed::new(keychain_helper::Process::locate(), keychain::SystemStore))
+    }
+
+    fn with<T>(run: impl FnOnce(&mut keychain::Vault, &Store) -> T) -> T {
+        let store = store();
         let mut vault = lock(&VAULT);
         let first = !vault.is_loaded();
-        let result = run(&mut vault, &store);
+        let result = run(&mut vault, store);
         if first && vault.is_loaded() {
             // Secrets of hosts deleted while the vault was not loaded go now.
             if let Ok(ids) = crate::open_project_db().and_then(|conn| super::hosts::list(&conn)).map(|hosts| hosts.into_iter().map(|host| host.id).collect::<Vec<_>>()) {
-                if let Err(err) = vault.prune(&store, |id| ids.iter().any(|known| known == id)) {
+                if let Err(err) = vault.prune(store, |id| ids.iter().any(|known| known == id)) {
                     eprintln!("[keychain] {err}");
                 }
             }
@@ -280,8 +289,8 @@ pub mod vault {
     /// Whether a host may have a saved secret; reads no secret data.
     pub fn may_have(host_id: &str) -> bool {
         match VAULT.try_lock() {
-            Ok(vault) => vault.may_have(&keychain::SystemStore, host_id),
-            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner().may_have(&keychain::SystemStore, host_id),
+            Ok(vault) => vault.may_have(store(), host_id),
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner().may_have(store(), host_id),
             // Being read right now (maybe waiting on a keychain prompt): let ssh ask Bento later.
             Err(std::sync::TryLockError::WouldBlock) => true,
         }
@@ -304,7 +313,7 @@ pub mod vault {
     }
 
     pub fn forget_host(host_id: &str) -> Result<(), String> {
-        lock(&VAULT).forget_host(&keychain::SystemStore, host_id)
+        lock(&VAULT).forget_host(store(), host_id)
     }
 
     /// The socket and a fresh token for one terminal of `host_id`; None if the socket could

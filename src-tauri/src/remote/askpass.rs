@@ -7,9 +7,9 @@
 //!
 //! The helper answers the host's own password prompt (or its key's passphrase prompt) once
 //! with the saved secret. It never opens the keychain itself: it asks the running Bento over a
-//! private Unix socket ([`channel`]), and Bento answers from its in-memory vault. So the only
-//! program that reads the keychain is Bento's main process, once per run, which is what macOS's
-//! 「始终允许」 applies to, and a terminal never causes a prompt of its own. Everything else, and a second attempt after a wrong saved password, is
+//! private Unix socket ([`channel`]), and Bento answers from its in-memory vault. So the keychain
+//! is read once per run, by Bento's main process through its keychain helper (keychain_helper.rs),
+//! which is what macOS's 「始终允许」 applies to, and a terminal never causes a prompt of its own. Everything else, and a second attempt after a wrong saved password, is
 //! asked on the terminal itself (/dev/tty), so retries behave as they did without the helper.
 //!
 //! A host key question ("Are you sure you want to continue connecting?") is never answered here:

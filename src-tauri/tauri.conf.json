@@ -45,7 +45,10 @@
     "macOS": {
       "signingIdentity": "-",
       "entitlements": "Entitlements.plist",
-      "hardenedRuntime": true
+      "hardenedRuntime": true,
+      "files": {
+        "MacOS/bento-keychain-helper": "../keychain-helper/bin/bento-keychain-helper"
+      }
     }
   },
   "plugins": {

@@ -113,6 +113,7 @@ dependencies = [
  "base64 0.22.1",
  "block2",
  "chrono",
+ "core-foundation",
  "crypto_secretbox",
  "dirs 5.0.1",
  "libc",
