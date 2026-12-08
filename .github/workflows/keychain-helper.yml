@@ -1,0 +1,189 @@
+name: Build keychain helper
+
+# Builds and signs bento-keychain-helper ONCE. Its output is committed to dev by hand
+# (keychain-helper/bin + pin.json) and every Bento release embeds those bytes as they are, so
+# the helper's cdhash, and the keychain's 「始终允许」 for it, survive Bento updates.
+# Run it only when the helper itself must change (see keychain-helper/README.md).
+on:
+  workflow_dispatch:
+  push:
+    branches: [keychain-helper/build]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bento-keychain-helper
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      MACOS_CERTIFICATE_SHA256: b546a8d5e45197c255752e969aad870561cc3814fe71823f7b5180416843582b
+      HELPER_IDENTIFIER: com.apphub.keychain-helper
+      MACOSX_DEPLOYMENT_TARGET: '10.13'
+    steps:
+      - name: Check out the helper source
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Test the protocol
+        working-directory: keychain-helper
+        run: cargo test --locked
+
+      - name: Prepare macOS signing identity
+        id: macos-signing
+        timeout-minutes: 5
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$MACOS_CERTIFICATE" || -z "$MACOS_CERTIFICATE_PASSWORD" ]]; then
+            echo '::error::MACOS_CERTIFICATE and MACOS_CERTIFICATE_PASSWORD are required.'
+            exit 1
+          fi
+          umask 077
+          SIGNING_DIR="${RUNNER_TEMP}/bento-signing"
+          KEYCHAIN="$SIGNING_DIR/signing.keychain-db"
+          PKCS12="$SIGNING_DIR/certificate.p12"
+          CERTIFICATE="$SIGNING_DIR/certificate.pem"
+          mkdir -m 700 "$SIGNING_DIR"
+          trap 'rm -f "$PKCS12"' EXIT
+          printf '%s' "$MACOS_CERTIFICATE" | /usr/bin/base64 -D > "$PKCS12"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$PKCS12" -k "$KEYCHAIN" -f pkcs12 -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security find-certificate -c 'Kohlarnhin Code Signing' -p "$KEYCHAIN" > "$CERTIFICATE"
+          CERTIFICATE_SHA256="$(openssl x509 -in "$CERTIFICATE" -outform DER | openssl dgst -sha256 -r | awk '{print $1}')"
+          if [[ "$CERTIFICATE_SHA256" != "$MACOS_CERTIFICATE_SHA256" ]]; then
+            echo '::error::The imported certificate does not match the pinned SHA-256 fingerprint.'
+            exit 1
+          fi
+          CERTIFICATE_SHA1="$(openssl x509 -in "$CERTIFICATE" -outform DER | openssl dgst -sha1 -r | awk '{print toupper($1)}')"
+          if ! grep -q "certificate leaf = H.*$CERTIFICATE_SHA1" keychain-helper/src/main.rs; then
+            echo '::error::keychain-helper/src/main.rs does not require the signing certificate of this repository.'
+            exit 1
+          fi
+          if ! sudo -n security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$CERTIFICATE"; then
+            echo '::error::The macOS runner could not set code-signing trust in the System keychain.'
+            exit 1
+          fi
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          KEYCHAINS=("$KEYCHAIN")
+          while IFS='"' read -r _ existing_path _; do
+            if [[ -n "$existing_path" && "$existing_path" != "$KEYCHAIN" ]]; then
+              KEYCHAINS+=("$existing_path")
+            fi
+          done <<< "$(security list-keychains -d user)"
+          security list-keychains -d user -s "${KEYCHAINS[@]}"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" |
+            awk -F'"' '$2 == "Kohlarnhin Code Signing" { split($1, fields, " "); print fields[2] }')"
+          if [[ "$IDENTITY" != "$CERTIFICATE_SHA1" ]]; then
+            echo '::error::Expected one code-signing identity matching the pinned certificate.'
+            exit 1
+          fi
+          printf 'identity=%s\n' "$IDENTITY" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign and pin the universal helper
+        env:
+          IDENTITY: ${{ steps.macos-signing.outputs.identity }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd keychain-helper
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          OUT="${RUNNER_TEMP}/keychain-helper"
+          mkdir -p "$OUT"
+          lipo -create -output "$OUT/bento-keychain-helper" \
+            target/aarch64-apple-darwin/release/bento-keychain-helper \
+            target/x86_64-apple-darwin/release/bento-keychain-helper
+          codesign --force --sign "$IDENTITY" --identifier "$HELPER_IDENTIFIER" \
+            --options runtime --timestamp=none "$OUT/bento-keychain-helper"
+          codesign --verify --strict --all-architectures \
+            -R="identifier \"$HELPER_IDENTIFIER\" and certificate leaf = H\"$IDENTITY\"" "$OUT/bento-keychain-helper"
+          lipo -info "$OUT/bento-keychain-helper"
+          codesign --display --verbose=4 "$OUT/bento-keychain-helper" 2>&1
+          SHA256="$(shasum -a 256 "$OUT/bento-keychain-helper" | awk '{print $1}')"
+          CDHASH_ARM64="$(codesign --display --verbose=3 --arch arm64 "$OUT/bento-keychain-helper" 2>&1 | sed -n 's/^CDHash=//p' | head -1)"
+          CDHASH_X86_64="$(codesign --display --verbose=3 --arch x86_64 "$OUT/bento-keychain-helper" 2>&1 | sed -n 's/^CDHash=//p' | head -1)"
+          if [[ ! "$CDHASH_ARM64" =~ ^[0-9a-f]{40}$ || ! "$CDHASH_X86_64" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Could not read the cdhash of both architectures.'
+            exit 1
+          fi
+          # Re-signing the same bytes with the same certificate must give the same cdhash.
+          cp "$OUT/bento-keychain-helper" "$OUT/resign-check"
+          codesign --force --sign "$IDENTITY" --identifier "$HELPER_IDENTIFIER" --options runtime --timestamp=none "$OUT/resign-check"
+          AGAIN="$(codesign --display --verbose=3 --arch x86_64 "$OUT/resign-check" 2>&1 | sed -n 's/^CDHash=//p' | head -1)"
+          rm "$OUT/resign-check"
+          echo "re-signed x86_64 cdhash: $AGAIN"
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          python3 - "$OUT/pin.json" "$VERSION" "$HELPER_IDENTIFIER" "$SHA256" "$CDHASH_ARM64" "$CDHASH_X86_64" "$IDENTITY" "$GITHUB_SHA" <<'PY'
+          import json, sys
+          out, version, identifier, sha256, arm64, x86_64, certificate, commit = sys.argv[1:]
+          pin = {
+              "version": version,
+              "protocol": 1,
+              "identifier": identifier,
+              "sha256": sha256,
+              "cdhash": {"arm64": arm64, "x86_64": x86_64},
+              "certificate_sha1": certificate,
+              "source_commit": commit,
+          }
+          with open(out, "w") as file:
+              json.dump(pin, file, indent=2)
+              file.write("\n")
+          PY
+          cat "$OUT/pin.json"
+          rustc --version > "$OUT/build-info.txt"
+          sw_vers >> "$OUT/build-info.txt"
+          echo "source commit $GITHUB_SHA" >> "$OUT/build-info.txt"
+
+      - name: Smoke-test the signed helper
+        env:
+          IDENTITY: ${{ steps.macos-signing.outputs.identity }}
+        run: bash keychain-helper/ci-smoke.sh "${RUNNER_TEMP}/keychain-helper/bento-keychain-helper" "$IDENTITY"
+
+      - name: Publish the signed helper to the keychain-helper/artifact branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/keychain-helper"
+          PUBLISH="$(mktemp -d)"
+          cp "$OUT/bento-keychain-helper" "$OUT/pin.json" "$OUT/build-info.txt" "$PUBLISH/"
+          cd "$PUBLISH"
+          git init -q -b artifact
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -m "keychain helper built from ${GITHUB_SHA}"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/keychain-helper/artifact
+
+      - name: Store the signed helper
+        uses: actions/upload-artifact@v7
+        with:
+          name: bento-keychain-helper
+          path: ${{ runner.temp }}/keychain-helper/
+          if-no-files-found: error
+
+      - name: Remove temporary macOS signing keychain
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          SIGNING_DIR="${RUNNER_TEMP}/bento-signing"
+          if [[ -f "$SIGNING_DIR/signing.keychain-db" ]]; then
+            security delete-keychain "$SIGNING_DIR/signing.keychain-db"
+          fi
+          rm -rf "$SIGNING_DIR"

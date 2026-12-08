@@ -5,3 +5,4 @@ src-tauri/gen/schemas/
 .codex-runs/
 .DS_Store
 *.log
+keychain-helper/target/
