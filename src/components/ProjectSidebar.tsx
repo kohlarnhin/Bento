@@ -152,6 +152,8 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
   const indicator = useRef<HTMLDivElement>(null);
   const drag = useRef<ProjectDrag | null>(null);
   const suppressClick = useRef(false);
+  /** A drag tried while searching or filtering: once it moves, a short hint says why nothing happens. */
+  const blockedDrag = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const searching = searchQuery.trim().length > 0;
   const filtering = searching || filter !== 'all';
   const shows = sidebarShows(filter);
@@ -267,6 +269,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
   const startPointer = (event: ReactPointerEvent<HTMLButtonElement>, id: string, kind: ProjectDrag['kind'] = 'project') => {
     if (event.button !== 0 || event.ctrlKey) return;
     suppressClick.current = false;
+    blockedDrag.current = !canReorder && filtering && kind === 'project' ? { pointerId: event.pointerId, x: event.clientX, y: event.clientY } : null;
     if (!canReorder) return;
     event.currentTarget.focus({ preventScroll: true });
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -278,6 +281,11 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
     };
   };
   const movePointer = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const blocked = blockedDrag.current;
+    if (blocked && event.pointerId === blocked.pointerId && Math.hypot(event.clientX - blocked.x, event.clientY - blocked.y) >= 5) {
+      blockedDrag.current = null;
+      toast('清除搜索和筛选后可拖动排序', { id: 'sidebar-reorder-hint', duration: 2400 });
+    }
     const current = drag.current;
     if (!current || event.pointerId !== current.pointerId) return;
     current.x = event.clientX;
@@ -310,6 +318,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
     updateTarget(current);
   };
   const finishPointer = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    blockedDrag.current = null;
     const current = drag.current;
     if (!current || event.pointerId !== current.pointerId) return;
     const original = current.kind === 'project' ? projects.map(project => project.id) : orderedGroups.map(group => group.id);
@@ -596,12 +605,13 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
     <SegmentedControl<SidebarFilter> className="sidebar-filters" label="筛选项目" value={filter} onChange={onFilterChange}
       options={[
         { value: 'all', label: '全部', attributes: { 'data-sidebar-filter': 'all' } },
-        { value: 'running', title: `运行中 ${runningCount} 个`, attributes: { 'data-sidebar-filter': 'running' },
-          label: <>运行中{runningCount > 0 && <span className="sidebar-filter-count" data-tone="running">{runningCount}</span>}</> },
-        { value: 'pinned', title: `置顶 ${pinnedCount} 个`, attributes: { 'data-sidebar-filter': 'pinned' },
-          label: <>置顶{pinnedCount > 0 && <span className="sidebar-filter-count">{pinnedCount}</span>}</> },
-        { value: 'remote', title: `只看 SSH 远程主机（${hosts.length} 台）`, attributes: { 'data-sidebar-filter': 'remote' },
-          label: <>SSH{hosts.length > 0 && <span className="sidebar-filter-count">{hosts.length}</span>}</> },
+        { value: 'running', title: `只看运行中的项目（${runningCount} 个）`, attributes: { 'data-sidebar-filter': 'running' },
+          label: <><span className="sidebar-filter-label">运行中</span>{runningCount > 0 && <span className="sidebar-filter-count" data-tone="running">{runningCount}</span>}</> },
+        { value: 'pinned', title: `只看置顶项目（${pinnedCount} 个）`, attributes: { 'data-sidebar-filter': 'pinned' },
+          label: <><span className="sidebar-filter-label">置顶</span>{pinnedCount > 0 && <span className="sidebar-filter-count">{pinnedCount}</span>}</> },
+        // The SSH count is every saved host (not the connected ones), like the list the filter shows.
+        { value: 'remote', title: `只看 SSH 远程主机（共 ${hosts.length} 台）`, attributes: { 'data-sidebar-filter': 'remote' },
+          label: <><span className="sidebar-filter-label">SSH</span>{hosts.length > 0 && <span className="sidebar-filter-count">{hosts.length}</span>}</> },
       ]} />
     <SidebarScrollArea ref={scrollArea} className="sidebar-scroll min-h-0 flex-1">
       <nav ref={projectList} id="project-list" aria-label="项目列表" className="relative flex min-h-full flex-col">
@@ -612,7 +622,6 @@ export const ProjectSidebar = memo(function ProjectSidebar({ projects, inactive,
           <p className="mt-0.5 text-[11px] text-muted-foreground">或者</p>
           <Button size="sm" className="mt-3 gap-1 px-2.5 text-[11px]" onClick={onCreate} data-add-first-project><Plus className="!size-3.5" />添加第一个项目</Button>
         </div> : <>
-        {filtering && <p className="px-2 pb-1 pt-2 text-[10px] leading-relaxed text-muted-foreground" data-reorder-search-hint>清除搜索和筛选后可拖动排序</p>}
         {filtering && !visibleProjects.length && <p role="status" className="h1-group mt-2 break-all px-3 py-5 text-xs leading-relaxed text-muted-foreground" data-project-search-empty>{searching ? `没有匹配「${searchQuery.trim()}」的项目` : filter === 'running' ? '没有运行中的项目' : filter === 'pinned' ? '没有置顶项目' : '没有符合筛选条件的项目'}</p>}
         {sections.map(renderSection)}
         </>}

@@ -209,20 +209,40 @@ fn import_draft(host: &ssh_config::ConfigHost) -> HostDraft {
 #[tauri::command]
 pub async fn remote_ssh_config_hosts() -> Result<Vec<ImportCandidate>, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let saved = hosts::list(&crate::open_project_db()?)?;
+        let conn = crate::open_project_db()?;
+        let (saved, sources) = (hosts::list(&conn)?, hosts::sources(&conn)?);
         Ok(config_hosts()?.into_iter().map(|host| {
-            let draft = import_draft(&host);
-            ImportCandidate { exists: hosts::is_duplicate(&saved, &draft), host }
+            let exists = hosts::normalize(import_draft(&host))
+                .is_ok_and(|draft| hosts::find_match(&saved, &sources, &draft, None).is_some());
+            ImportCandidate { exists, host }
         }).collect())
     }).await.map_err(|err| format!("读取 ~/.ssh/config 失败：{err}"))?
 }
 
+/// After an import updated hosts: drops file connections whose address, user or key changed, and
+/// the passwords remembered for this run, so the next connection uses the imported values.
+async fn refresh_updated(state: &RemoteState, imported: &[hosts::ImportedHost]) {
+    for item in imported {
+        let Some(before) = &item.previous else { continue };
+        let saved = &item.host;
+        if (&before.address, before.port, &before.username, before.auth, &before.key_path)
+            != (&saved.address, saved.port, &saved.username, saved.auth, &saved.key_path)
+        {
+            state.disconnect(&saved.id).await;
+        }
+        state.forget(&saved.id);
+    }
+}
+
+/// Imports the chosen ~/.ssh/config hosts: new ones are added, already saved ones updated.
 #[tauri::command]
-pub async fn remote_hosts_import(aliases: Vec<String>) -> Result<Vec<SshHost>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let drafts = config_hosts()?.iter().filter(|host| aliases.contains(&host.alias)).map(import_draft).collect();
-        hosts::import(&crate::open_project_db()?, drafts)
-    }).await.map_err(|err| format!("导入失败：{err}"))?
+pub async fn remote_hosts_import(state: State<'_, RemoteState>, aliases: Vec<String>) -> Result<hosts::ImportResult, String> {
+    let imported = tauri::async_runtime::spawn_blocking(move || {
+        let items = config_hosts()?.iter().filter(|host| aliases.contains(&host.alias)).map(|host| import_draft(host).into()).collect();
+        hosts::import_with(&crate::open_project_db()?, items, |_| Ok(()))
+    }).await.map_err(|err| format!("导入失败：{err}"))??;
+    refresh_updated(&state, &imported).await;
+    Ok(hosts::ImportResult::from_imported(imported))
 }
 
 #[derive(Serialize)]
@@ -258,14 +278,6 @@ pub struct TermiusScan {
 /// Where an imported key will be written; only used to validate drafts before writing.
 const KEY_PLACEHOLDER: &str = "~/.ssh/bento-termius/key";
 
-fn placeholder_host(draft: &HostDraft) -> SshHost {
-    SshHost {
-        id: String::new(), name: draft.name.clone(), address: draft.address.clone(), port: draft.port.unwrap_or(hosts::DEFAULT_PORT),
-        username: draft.username.clone(), auth: draft.auth, key_path: draft.key_path.clone(), config_alias: draft.config_alias.clone(),
-        group: draft.group.clone(),
-    }
-}
-
 /// Reads the Termius profile (read-only). macOS asks once whether Bento may read Termius's
 /// keychain entry; the decrypted data stays in memory until it is imported or discarded.
 #[tauri::command]
@@ -273,12 +285,12 @@ pub async fn remote_termius_scan(state: State<'_, RemoteState>) -> Result<Termiu
     static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
     let home = home().ok_or("找不到用户主目录")?;
     lock(&state.termius).take();
-    let (loaded, saved) = tauri::async_runtime::spawn_blocking(move || {
+    let (loaded, saved, sources) = tauri::async_runtime::spawn_blocking(move || {
         let loaded = termius::load(&home, |service| {
             termius::local::keychain_password(service, termius::local::KEYCHAIN_ACCOUNT, termius::KEYCHAIN_TIMEOUT)
         })?;
-        let saved = hosts::list(&crate::open_project_db()?)?;
-        Ok::<_, String>((loaded, saved))
+        let conn = crate::open_project_db()?;
+        Ok::<_, String>((loaded, hosts::list(&conn)?, hosts::sources(&conn)?))
     }).await.map_err(|err| format!("读取 Termius 失败：{err}"))??;
     let plan = loaded.plan;
     let mut skipped = plan.skipped.clone();
@@ -294,7 +306,7 @@ pub async fn remote_termius_scan(state: State<'_, RemoteState>) -> Result<Termiu
             notes.push("Termius 中的代理设置不会导入".to_string());
         }
         let (exists, importable) = match hosts::normalize(draft) {
-            Ok(draft) => (hosts::is_duplicate(&saved, &draft), true),
+            Ok(draft) => (hosts::find_match(&saved, &sources, &draft, Some(&termius::source(host))).is_some(), true),
             Err(reason) => {
                 skipped.push(format!("主机「{name}」：{reason}"));
                 notes.push(reason);
@@ -337,20 +349,14 @@ pub fn remote_termius_discard(state: State<'_, RemoteState>) {
     lock(&state.termius).take();
 }
 
-fn import_termius(plan: &termius::model::Plan, ids: &[String], with_passwords: bool) -> Result<Vec<SshHost>, String> {
+fn import_termius(plan: &termius::model::Plan, ids: &[String], with_passwords: bool) -> Result<Vec<hosts::ImportedHost>, String> {
     let home = home().ok_or("找不到用户主目录")?;
     let conn = crate::open_project_db()?;
-    // Hosts that will actually be added: chosen, valid, and not already saved.
-    let mut pending = hosts::list(&conn)?;
-    let mut selected = Vec::new();
-    for host in plan.hosts.iter().filter(|host| ids.contains(&host.entity)) {
-        let Ok(draft) = hosts::normalize(termius::draft(host, host.key.map(|_| KEY_PLACEHOLDER.to_string()))) else { continue };
-        if hosts::is_duplicate(&pending, &draft) {
-            continue;
-        }
-        pending.push(placeholder_host(&draft));
-        selected.push(host);
-    }
+    // Chosen and valid hosts; new ones are added and saved ones updated by hosts::import_with.
+    let selected: Vec<&termius::model::Host> = plan.hosts.iter()
+        .filter(|host| ids.contains(&host.entity))
+        .filter(|host| hosts::normalize(termius::draft(host, host.key.map(|_| KEY_PLACEHOLDER.to_string()))).is_ok())
+        .collect();
     let mut key_indexes: Vec<usize> = selected.iter().filter_map(|host| host.key).collect();
     key_indexes.sort_unstable();
     key_indexes.dedup();
@@ -359,44 +365,44 @@ fn import_termius(plan: &termius::model::Plan, ids: &[String], with_passwords: b
         termius::local::KeyFile { id: &key.entity, label: &key.label, contents: &key.private_key }
     }).collect();
     let written = termius::local::write_keys(&home, &files)?;
-    let drafts: Vec<HostDraft> = selected.iter().map(|host| {
+    let items: Vec<hosts::ImportItem> = selected.iter().map(|host| {
         let key_path = host.key.and_then(|index| written.paths.get(&plan.keys[index].entity)).map(|path| termius::local::tilde(path, &home));
-        termius::draft(host, key_path)
+        hosts::ImportItem { draft: termius::draft(host, key_path), source: Some(termius::source(host)) }
     }).collect();
-    let mut stored: Vec<String> = Vec::new();
-    let result = hosts::import_with(&conn, drafts, |added| {
+    // Keychain entries written so far, with what they held before (restored if the import fails).
+    let mut stored: Vec<(String, Option<String>)> = Vec::new();
+    let result = hosts::import_with(&conn, items, |imported| {
         if !with_passwords {
             return Ok(());
         }
-        for (index, saved) in added {
-            let source = selected[*index];
-            if !source.password.is_empty() {
-                let account = termius::password_account(&saved.id);
-                keychain::set(&account, &source.password)?;
-                stored.push(account);
-            }
-            if let Some(key) = source.key.map(|index| &plan.keys[index]).filter(|key| !key.passphrase.is_empty()) {
-                let account = termius::passphrase_account(&saved.id);
-                keychain::set(&account, &key.passphrase)?;
-                stored.push(account);
+        for item in imported {
+            let source = selected[item.index];
+            let key = source.key.map(|index| &plan.keys[index]);
+            for (account, secret) in termius::secrets(source, key, &item.host.id) {
+                let before = if item.previous.is_some() { keychain::get(&account)? } else { None };
+                keychain::set(&account, &secret)?;
+                stored.push((account, before));
             }
         }
         Ok(())
     });
     match result {
-        Ok(added) => {
+        Ok(imported) => {
             // Keys written for hosts that turned out to be duplicates are removed again.
-            let used: Vec<String> = added.iter().filter_map(|host| host.key_path.clone()).collect();
+            let used: Vec<String> = imported.iter().filter_map(|item| item.host.key_path.clone()).collect();
             for path in &written.created {
                 if !used.contains(&termius::local::tilde(path, &home)) {
                     let _ = std::fs::remove_file(path);
                 }
             }
-            Ok(added)
+            Ok(imported)
         }
         Err(err) => {
-            for account in &stored {
-                let _ = keychain::delete(account);
+            for (account, before) in stored.iter().rev() {
+                let _ = match before {
+                    Some(secret) => keychain::set(account, secret),
+                    None => keychain::delete(account),
+                };
             }
             written.rollback();
             Err(format!("{err}。本次没有导入任何主机"))
@@ -404,23 +410,29 @@ fn import_termius(plan: &termius::model::Plan, ids: &[String], with_passwords: b
     }
 }
 
-/// Imports the chosen Termius hosts: private keys go to ~/.ssh/bento-termius, passwords to the
+/// Imports the chosen Termius hosts (new ones are added, saved ones updated): private keys go to ~/.ssh/bento-termius, passwords to the
 /// keychain when `with_passwords`, and either everything is saved or nothing is.
 #[tauri::command]
 pub async fn remote_termius_import(
     state: State<'_, RemoteState>, token: String, ids: Vec<String>, with_passwords: bool,
-) -> Result<Vec<SshHost>, String> {
+) -> Result<hosts::ImportResult, String> {
     let session = lock(&state.termius).take().filter(|session| session.token == token)
         .ok_or("导入数据已过期，请重新读取 Termius")?;
     let (session, result) = tauri::async_runtime::spawn_blocking(move || {
         let result = import_termius(&session.plan, &ids, with_passwords);
         (session, result)
     }).await.map_err(|err| format!("导入失败：{err}"))?;
-    if result.is_err() {
-        // Keep the data so the person can retry without another keychain prompt.
-        *lock(&state.termius) = Some(session);
+    match result {
+        Ok(imported) => {
+            refresh_updated(&state, &imported).await;
+            Ok(hosts::ImportResult::from_imported(imported))
+        }
+        Err(err) => {
+            // Keep the data so the person can retry without another keychain prompt.
+            *lock(&state.termius) = Some(session);
+            Err(err)
+        }
     }
-    result
 }
 
 #[derive(Serialize)]

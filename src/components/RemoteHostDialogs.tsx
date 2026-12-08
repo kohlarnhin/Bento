@@ -3,8 +3,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { homeDir } from '@tauri-apps/api/path';
 import { open } from '@tauri-apps/plugin-dialog';
 import { FolderOpen } from 'lucide-react';
-import type { SshAuthMethod, SshHost, SshHostDraft, SshImportCandidate, SshImportSource, TermiusScan } from '../types';
-import { emptyHostDraft, hostTarget, hostToDraft, parsePort, termiusStats, validateHostDraft } from '../lib/remoteHosts';
+import type { SshAuthMethod, SshHost, SshHostDraft, SshImportCandidate, SshImportResult, SshImportSource, TermiusScan } from '../types';
+import {
+  chooseExisting, emptyHostDraft, hostTarget, hostToDraft, importButtonLabel, importCounts, parsePort, termiusStats, validateHostDraft,
+} from '../lib/remoteHosts';
 import { hostDocs } from '../lib/remoteEditors';
 import Button from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -136,7 +138,7 @@ const importSources: { value: SshImportSource; label: string }[] = [
 export function RemoteImportDialog({ initialSource = 'sshConfig', onClose, onImported }: {
   initialSource?: SshImportSource;
   onClose: () => void;
-  onImported: (hosts: SshHost[]) => void;
+  onImported: (result: SshImportResult) => void;
 }) {
   const [source, setSource] = useState<SshImportSource>(initialSource);
   const [busy, setBusy] = useState(false);
@@ -145,9 +147,9 @@ export function RemoteImportDialog({ initialSource = 'sshConfig', onClose, onImp
     void invoke('remote_termius_discard').catch(() => undefined);
     onClose();
   };
-  const imported = (hosts: SshHost[]) => {
+  const imported = (result: SshImportResult) => {
     void invoke('remote_termius_discard').catch(() => undefined);
-    onImported(hosts);
+    onImported(result);
   };
   return <Dialog open onOpenChange={open => { if (!open) close(); }}>
     <DialogContent className="max-w-lg" data-remote-import-dialog hideClose={busy}>
@@ -164,11 +166,32 @@ export function RemoteImportDialog({ initialSource = 'sshConfig', onClose, onImp
   </Dialog>;
 }
 
+/** 「已添加」 tag of a saved host in the import list; says it will be updated once it is ticked. */
+function ExistsTag({ chosen }: { chosen: boolean }) {
+  return <span className="ml-2 text-[11px] font-normal text-muted-foreground" data-import-exists>{chosen ? '已添加 · 将更新' : '已添加'}</span>;
+}
+
+/** One switch for every already added host: ticking it updates them all from the source. */
+function UpdateExisting({ existing, chosen, disabled, onChange }: {
+  existing: string[]; chosen: ReadonlySet<string>; disabled: boolean; onChange: (on: boolean) => void;
+}) {
+  if (!existing.length) return null;
+  const picked = existing.filter(key => chosen.has(key)).length;
+  return <label className="flex cursor-pointer items-start gap-2.5 px-0.5 text-[12px]" data-import-update-existing>
+    <input type="checkbox" className="mt-0.5 accent-[hsl(var(--primary))]" checked={picked === existing.length} disabled={disabled}
+      ref={element => { if (element) element.indeterminate = picked > 0 && picked < existing.length; }}
+      onChange={event => onChange(event.target.checked)} />
+    <span>同时更新已添加的 {existing.length} 台主机
+      <span className="block text-[11px] text-muted-foreground">按来源覆盖地址、端口、用户名、认证方式和分组；Bento 中的名称和排序保持不变。</span>
+    </span>
+  </label>;
+}
+
 interface ImportPaneProps {
   busy: boolean;
   setBusy: (busy: boolean) => void;
   onCancel: () => void;
-  onImported: (hosts: SshHost[]) => void;
+  onImported: (result: SshImportResult) => void;
 }
 
 function SshConfigImport({ busy: saving, setBusy: setSaving, onCancel, onImported }: ImportPaneProps) {
@@ -193,19 +216,22 @@ function SshConfigImport({ busy: saving, setBusy: setSaving, onCancel, onImporte
     if (!chosen.size || saving) return;
     setSaving(true);
     setError('');
-    void invoke<SshHost[]>('remote_hosts_import', { aliases: [...chosen] })
+    void invoke<SshImportResult>('remote_hosts_import', { aliases: [...chosen] })
       .then(onImported, reason => setError(String(reason)))
       .finally(() => setSaving(false));
   };
+  const items = (candidates ?? []).map(item => ({ key: item.alias, exists: item.exists }));
+  const existing = items.filter(item => item.exists).map(item => item.key);
   return <>
+    <UpdateExisting existing={existing} chosen={chosen} disabled={saving} onChange={on => setChosen(previous => chooseExisting(previous, existing, on))} />
     <div className="h1-group max-h-[46vh] overflow-y-auto p-1.5" role="group" aria-label="可导入的主机" data-import-source="ssh-config">
       {!candidates ? <p className="p-3 text-xs text-muted-foreground">正在读取 ~/.ssh/config…</p>
         : !candidates.length ? <p className="p-3 text-xs leading-relaxed text-muted-foreground">没有找到可导入的主机。~/.ssh/config 中的具体 Host 条目（不含 * 通配）会出现在这里。</p>
         : candidates.map(item => <label key={item.alias} className="flex cursor-pointer items-start gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--h1-hover)] has-[:disabled]:cursor-default has-[:disabled]:opacity-55">
-          <input type="checkbox" className="mt-1 accent-[hsl(var(--primary))]" checked={item.exists || chosen.has(item.alias)}
-            disabled={item.exists || saving} onChange={() => toggle(item.alias)} />
+          <input type="checkbox" className="mt-1 accent-[hsl(var(--primary))]" checked={chosen.has(item.alias)}
+            disabled={saving} onChange={() => toggle(item.alias)} />
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-[13px] font-medium">{item.alias}{item.exists && <span className="ml-2 text-[11px] font-normal text-muted-foreground">已添加</span>}</span>
+            <span className="block truncate text-[13px] font-medium">{item.alias}{item.exists && <ExistsTag chosen={chosen.has(item.alias)} />}</span>
             <span className="block truncate text-[11.5px] text-muted-foreground">
               {hostTarget({ address: item.hostName, port: item.port ?? 22, username: item.user ?? '' })}
               {item.identityFile && ` · ${item.identityFile}`}
@@ -217,7 +243,7 @@ function SshConfigImport({ busy: saving, setBusy: setSaving, onCancel, onImporte
     {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
     <div className="flex justify-end gap-2">
       <Button variant="outline" disabled={saving} onClick={onCancel}>取消</Button>
-      <Button disabled={saving || !chosen.size} onClick={submit}>{saving ? '导入中…' : `导入 ${chosen.size} 台主机`}</Button>
+      <Button disabled={saving || !chosen.size} onClick={submit}>{saving ? '导入中…' : importButtonLabel(importCounts(items, chosen))}</Button>
     </div>
   </>;
 }
@@ -248,11 +274,13 @@ function TermiusImport({ busy, setBusy, onCancel, onImported }: ImportPaneProps)
     if (!scan || !chosen.size || busy) return;
     setBusy(true);
     setError('');
-    void invoke<SshHost[]>('remote_termius_import', { token: scan.token, ids: [...chosen], withPasswords })
+    void invoke<SshImportResult>('remote_termius_import', { token: scan.token, ids: [...chosen], withPasswords })
       .then(onImported, reason => setError(String(reason)))
       .finally(() => setBusy(false));
   };
   const stats = scan ? termiusStats(scan) : null;
+  const items = (scan?.candidates ?? []).filter(item => item.importable).map(item => ({ key: item.id, exists: item.exists }));
+  const existing = items.filter(item => item.exists).map(item => item.key);
   return <>
     {phase !== 'ready' || !scan ? <div className="h1-group space-y-2 p-3 text-[12px] leading-relaxed text-muted-foreground" data-import-source="termius">
       <p>Bento 会只读地读取这台 Mac 上 Termius 的本地数据（官网版或 App Store 版），包括主机、分组、用户名、私钥和密码，不会修改 Termius，也不需要关闭它。</p>
@@ -267,13 +295,14 @@ function TermiusImport({ busy, setBusy, onCancel, onImported }: ImportPaneProps)
         <summary className="cursor-pointer select-none">查看跳过的项目及原因</summary>
         <ul className="mt-1.5 list-disc space-y-0.5 pl-4">{scan.skipped.map((reason, index) => <li key={index} className="break-all">{reason}</li>)}</ul>
       </details>}
+      <UpdateExisting existing={existing} chosen={chosen} disabled={busy} onChange={on => setChosen(previous => chooseExisting(previous, existing, on))} />
       <div className="h1-group max-h-[40vh] overflow-y-auto p-1.5" role="group" aria-label="Termius 中的主机" data-import-source="termius">
         {!scan.candidates.length ? <p className="p-3 text-xs text-muted-foreground">Termius 里没有可导入的主机。</p>
           : scan.candidates.map(item => <label key={item.id} className="flex cursor-pointer items-start gap-3 rounded-lg px-2.5 py-2 hover:bg-[var(--h1-hover)] has-[:disabled]:cursor-default has-[:disabled]:opacity-55">
-            <input type="checkbox" className="mt-1 accent-[hsl(var(--primary))]" checked={item.exists || chosen.has(item.id)}
-              disabled={item.exists || !item.importable || busy} onChange={() => toggle(item.id)} />
+            <input type="checkbox" className="mt-1 accent-[hsl(var(--primary))]" checked={item.importable && chosen.has(item.id)}
+              disabled={!item.importable || busy} onChange={() => toggle(item.id)} />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-[13px] font-medium">{item.name}{item.exists && <span className="ml-2 text-[11px] font-normal text-muted-foreground">已添加</span>}</span>
+              <span className="block truncate text-[13px] font-medium">{item.name}{item.exists && <ExistsTag chosen={chosen.has(item.id)} />}</span>
               <span className="block truncate text-[11.5px] text-muted-foreground">
                 {hostTarget({ address: item.address, port: item.port, username: item.username })}
                 {item.group && ` · ${item.group}`}
@@ -300,7 +329,7 @@ function TermiusImport({ busy, setBusy, onCancel, onImported }: ImportPaneProps)
     <div className="flex justify-end gap-2">
       <Button variant="outline" disabled={busy} onClick={onCancel}>取消</Button>
       {phase === 'ready' && scan
-        ? <Button disabled={busy || !chosen.size} onClick={submit}>{busy ? '导入中…' : `导入 ${chosen.size} 台主机`}</Button>
+        ? <Button disabled={busy || !chosen.size} onClick={submit}>{busy ? '导入中…' : importButtonLabel(importCounts(items, chosen))}</Button>
         : <Button disabled={busy} onClick={read} data-termius-read>{phase === 'reading' ? '读取中…' : error ? '重新读取' : '读取 Termius 数据'}</Button>}
     </div>
   </>;

@@ -119,6 +119,25 @@ pub fn display_name(host: &model::Host) -> String {
     name.chars().filter(|c| !c.is_control()).take(60).collect()
 }
 
+/// The import source a Termius host is recorded under, so importing it again updates that host.
+pub fn source(host: &model::Host) -> String {
+    format!("termius:{}", host.entity)
+}
+
+/// Keychain entries an import saves for a Bento host: the Termius password and the key's
+/// passphrase, each only when Termius has one. An empty secret is never listed, so importing
+/// over an existing host never clears a password it already has.
+pub fn secrets(host: &model::Host, key: Option<&model::Key>, host_id: &str) -> Vec<(String, String)> {
+    let mut secrets = Vec::new();
+    if !host.password.is_empty() {
+        secrets.push((password_account(host_id), host.password.clone()));
+    }
+    if let Some(key) = key.filter(|key| !key.passphrase.is_empty()) {
+        secrets.push((passphrase_account(host_id), key.passphrase.clone()));
+    }
+    secrets
+}
+
 /// The Bento host a Termius host becomes. `key_path` is where its private key was written.
 pub fn draft(host: &model::Host, key_path: Option<String>) -> HostDraft {
     let auth = if key_path.is_some() {
@@ -165,6 +184,17 @@ mod tests {
         let keyed = draft(&host(), Some("~/.ssh/bento-termius/k".into()));
         assert_eq!((keyed.auth, keyed.key_path.as_deref()), (AuthMethod::Key, Some("~/.ssh/bento-termius/k")));
         assert_eq!(passphrase_account("h1"), "h1#passphrase");
+    }
+
+    #[test]
+    fn secrets_skip_what_termius_does_not_have() {
+        assert_eq!(source(&host()), "termius:1/1");
+        assert!(secrets(&host(), None, "h1").is_empty());
+        let key = model::Key { entity: "k".into(), label: String::new(), private_key: "PRIVATE".into(), passphrase: String::new() };
+        assert!(secrets(&host(), Some(&key), "h1").is_empty());
+        let locked = model::Key { passphrase: "短语".into(), ..key };
+        assert_eq!(secrets(&Host { password: "pw".into(), ..host() }, Some(&locked), "h1"),
+            [("h1".to_string(), "pw".to_string()), ("h1#passphrase".to_string(), "短语".to_string())]);
     }
 
     fn fixture() -> std::path::PathBuf {

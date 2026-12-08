@@ -408,19 +408,40 @@
   }
   .sidebar-scroll-viewport::-webkit-scrollbar { display: none; }
   .sidebar-scroll > .sidebar-scroll-viewport { height: 100%; }
-  .sidebar-filters { align-self: stretch; flex: none; margin-top: 8px; }
-  .sidebar-filters .segmented-option { gap: 5px; padding: 4px 6px; font-size: 12px; line-height: 18px; white-space: nowrap; }
+  /* Each segment is as wide as its text and count plus even padding, and the spare width is shared
+     equally, so the selected pill always leaves room around 运行中 and its count. */
+  .sidebar-filters { align-self: stretch; flex: none; margin-top: 8px; container-type: inline-size; }
+  .sidebar-filters .segmented-option {
+    flex: 1 1 auto;
+    gap: 4px;
+    padding: 4px 8px;
+    font-size: 12px;
+    line-height: 18px;
+    white-space: nowrap;
+  }
+  .sidebar-filter-label { flex: none; }
   .sidebar-filter-count {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
     min-width: 16px;
-    padding-inline: 4px;
-    border-radius: 999px;
+    height: 16px;
+    padding-inline: 4.5px;
+    border-radius: 8px;
     background: hsl(var(--muted-foreground) / .12);
     color: hsl(var(--muted-foreground));
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 500;
-    line-height: 16px;
+    line-height: 1;
     font-variant-numeric: tabular-nums;
-    text-align: center;
+  }
+  /* A narrower sidebar first tightens the padding, then drops the counts (they stay in the tooltips). */
+  @container (max-width: 236px) {
+    .sidebar-filters .segmented-option { gap: 3px; padding-inline: 5px; }
+  }
+  @container (max-width: 204px) {
+    .sidebar-filters .sidebar-filter-count { display: none; }
   }
   .sidebar-filter-count[data-tone="running"] { background: rgb(52 199 89 / .16); color: rgb(36 138 61); }
   .dark .sidebar-filter-count[data-tone="running"] { color: rgb(48 209 88); }

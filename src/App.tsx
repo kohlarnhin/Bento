@@ -28,7 +28,7 @@ import { GroupDialog } from './components/GroupDialog';
 import { RemoteHostView, type RemoteView } from './components/RemoteHostView';
 import { RemoteHostDeleteDialog, RemoteHostDialog, RemoteImportDialog } from './components/RemoteHostDialogs';
 import type { RemoteHostAction } from './components/ProjectSidebar';
-import { hostSections, isRemoteTerminal, REMOTE_TERMINAL_PREFIX, remoteTerminalId } from './lib/remoteHosts';
+import { hostSections, importSummary, isRemoteTerminal, REMOTE_TERMINAL_PREFIX, remoteTerminalId } from './lib/remoteHosts';
 import { activeEditor, closeHostDocs, renameHostDocs } from './lib/remoteEditors';
 import Button from './components/ui/button';
 import { Toaster } from './components/ui/sonner';
@@ -1090,10 +1090,10 @@ export function App() {
             if (!hostForm.host) { setActiveLogProject(null); setRemote({ hostId: host.id, view: 'terminal' }); }
             toast.success(hostForm.host ? '已保存' : `已添加「${host.name}」`);
           }} />}</MotionPresence>
-        <MotionPresence>{importOpen && <RemoteImportDialog initialSource={importOpen} onClose={() => setImportOpen(null)} onImported={added => {
+        <MotionPresence>{importOpen && <RemoteImportDialog initialSource={importOpen} onClose={() => setImportOpen(null)} onImported={result => {
           setImportOpen(null);
           void loadHosts();
-          toast.success(added.length ? `已导入 ${added.length} 台主机` : '所选主机都已添加过');
+          toast.success(importSummary(result));
         }} />}</MotionPresence>
         <MotionPresence>{deleteHost && <RemoteHostDeleteDialog host={deleteHost} onClose={() => setDeleteHost(null)} onDeleted={() => {
           const id = deleteHost.id;

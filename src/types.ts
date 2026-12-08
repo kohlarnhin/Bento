@@ -320,6 +320,11 @@ export interface SshImportCandidate {
   exists: boolean;
 }
 export type SshImportSource = 'sshConfig' | 'termius';
+/** What an import did: hosts it added, and saved hosts it updated from the source. */
+export interface SshImportResult {
+  added: SshHost[];
+  updated: SshHost[];
+}
 export interface TermiusCandidate {
   id: string;
   name: string;
