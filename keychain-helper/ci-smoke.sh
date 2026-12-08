@@ -16,6 +16,14 @@ cp "$WORK/target/release/examples/smoke" "$WORK/smoke-other"
 codesign --force --sign "$IDENTITY" --identifier com.apphub.app --options runtime "$WORK/smoke-bento"
 codesign --force --sign - --identifier com.apphub.app "$WORK/smoke-other"
 codesign --display -r- "$WORK/smoke-bento"
+# The Intel slice too, when Rosetta is available (signed now, while the identity is reachable).
+if arch -x86_64 /usr/bin/true 2>/dev/null; then
+  rustup target add x86_64-apple-darwin >/dev/null 2>&1 || true
+  if cargo build --locked --release --example smoke --target x86_64-apple-darwin --target-dir "$WORK/target"; then
+    cp "$WORK/target/x86_64-apple-darwin/release/examples/smoke" "$WORK/smoke-bento-x86"
+    codesign --force --sign "$IDENTITY" --identifier com.apphub.app --options runtime "$WORK/smoke-bento-x86"
+  fi
+fi
 
 KEYCHAIN="$WORK/smoke.keychain-db"
 PASSWORD="$(openssl rand -hex 16)"
@@ -44,14 +52,11 @@ if security find-generic-password -s "Bento SSH" -a bento-ssh-vault "$KEYCHAIN" 
   exit 1
 fi
 
-# The Intel slice too, when Rosetta is available on this runner.
-if arch -x86_64 /usr/bin/true 2>/dev/null; then
-  rustup target add x86_64-apple-darwin >/dev/null 2>&1 || true
-  if cargo build --locked --release --example smoke --target x86_64-apple-darwin --target-dir "$WORK/target"; then
-    cp "$WORK/target/x86_64-apple-darwin/release/examples/smoke" "$WORK/smoke-bento-x86"
-    codesign --force --sign "$IDENTITY" --identifier com.apphub.app --options runtime "$WORK/smoke-bento-x86"
-    arch -x86_64 "$WORK/smoke-bento-x86" "$HELPER" accept
-  fi
+if [[ -x "$WORK/smoke-bento-x86" ]]; then
+  # The x86_64 slice alone keeps its own signature (same cdhash), so this runs exactly that code.
+  lipo "$HELPER" -thin x86_64 -output "$WORK/helper-x86_64"
+  codesign --verify --strict "$WORK/helper-x86_64"
+  arch -x86_64 "$WORK/smoke-bento-x86" "$WORK/helper-x86_64" accept
 else
   echo "::warning::Rosetta is not available; only the native slice of the helper was smoke-tested."
 fi
