@@ -152,7 +152,22 @@ jobs:
       - name: Smoke-test the signed helper
         env:
           IDENTITY: ${{ steps.macos-signing.outputs.identity }}
-        run: bash keychain-helper/ci-smoke.sh "${RUNNER_TEMP}/keychain-helper/bento-keychain-helper" "$IDENTITY"
+        shell: bash
+        run: |
+          set -uo pipefail
+          LOG="${RUNNER_TEMP}/keychain-helper-smoke.log"
+          bash keychain-helper/ci-smoke.sh "${RUNNER_TEMP}/keychain-helper/bento-keychain-helper" "$IDENTITY" > "$LOG" 2>&1
+          STATUS=$?
+          cat "$LOG"
+          if [[ $STATUS -ne 0 ]]; then
+            # The whole log as one annotation, readable without signing in to GitHub.
+            python3 - "$LOG" <<'PY'
+          import sys
+          text = open(sys.argv[1], errors="replace").read()[-30000:]
+          print("::error title=keychain helper smoke test::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          PY
+            exit 1
+          fi
 
       - name: Publish the signed helper to the keychain-helper/artifact branch
         env:
