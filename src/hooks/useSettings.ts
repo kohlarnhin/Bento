@@ -18,6 +18,8 @@ interface Settings {
   'pet.enabled': boolean;
   'pet.top.enabled'?: boolean;
   'pet.corner.enabled'?: boolean;
+  /** null until decided once from the saved hosts (see resolveRemoteModule). */
+  'remote.enabled'?: boolean | null;
 }
 
 const defaults = {
@@ -29,6 +31,7 @@ const defaults = {
   'pet.enabled': true,
   'pet.top.enabled': true,
   'pet.corner.enabled': true,
+  'remote.enabled': false,
 };
 type Feature = keyof typeof defaults;
 type Appearance = 'system' | 'light' | 'dark';
@@ -68,6 +71,8 @@ export function useSettings() {
   const [maxSaving, setMaxSaving] = useState(false);
   const [maxError, setMaxError] = useState<string | null>(null);
   const [features, setFeatures] = useState(defaults);
+  /** The saved 远程主机（SSH） switch; null while never decided, undefined before settings load. */
+  const [remoteSaved, setRemoteSaved] = useState<boolean | null | undefined>(undefined);
   const [featureSaving, setFeatureSaving] = useState<Feature>();
   const [featureError, setFeatureError] = useState<{ key: Feature; message: string } | null>(null);
   const featurePending = useRef(false);
@@ -146,7 +151,9 @@ export function useSettings() {
         'pet.enabled': settings['pet.enabled'] ?? true,
         'pet.top.enabled': settings['pet.top.enabled'] ?? true,
         'pet.corner.enabled': settings['pet.corner.enabled'] ?? true,
+        'remote.enabled': settings['remote.enabled'] ?? false,
       });
+      setRemoteSaved(settings['remote.enabled'] ?? null);
     }).catch(error => { if (active) setFontError(`读取设置失败：${error}`); })
       .finally(() => { if (active) setFontLoading(false); });
     void initialAutostart.then(status => { if (active) setAutostart(status); })
@@ -236,7 +243,7 @@ export function useSettings() {
     }
   }, [autostart]);
 
-  const changeFeature = async (key: Feature, value: boolean) => {
+  const changeFeature = useCallback(async (key: Feature, value: boolean) => {
     if (featurePending.current) return;
     featurePending.current = true;
     setFeatureSaving(key);
@@ -244,17 +251,18 @@ export function useSettings() {
     try {
       await invoke('set_setting', { key, value });
       setFeatures(previous => ({ ...previous, [key]: value }));
+      if (key === 'remote.enabled') setRemoteSaved(value);
     } catch (error) {
       setFeatureError({ key, message: String(error) });
     } finally {
       featurePending.current = false;
       setFeatureSaving(undefined);
     }
-  };
+  }, []);
 
   return { fontSize, fontLoading, fontSaving, fontError, changeFontSize,
     maxPerProject, maxSaving, maxError, changeMaxPerProject,
-    features, featureSaving, featureError, changeFeature,
+    features, featureSaving, featureError, changeFeature, remoteSaved,
     appearance, colorScheme, appearanceSaving, appearanceError, changeAppearance,
     autostart, autostartSaving, autostartError, changeAutostart,
     windowSize, windowSizeSaving, windowSizeError, changeWindowSize, refreshWindowSize };

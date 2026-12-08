@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2, Focus, FolderPlus, Play, Plus, RefreshCw, Search, Server, Square, Terminal } from 'lucide-react';
+import { Columns2, Focus, FolderOpen, FolderPlus, Pencil, Play, Plus, RefreshCw, Search, Server, Square, Terminal } from 'lucide-react';
 import type { ProjectConfig, ProjectStatus, Snippet, SshHost } from '../types';
 import { hostTarget, searchHosts } from '../lib/remoteHosts';
 import type { AgentArgv, ProjectAgentSession } from '../lib/agentSessions';
 import { quickSwitcherResultKey, quickSwitcherSessionOptions } from '../lib/quickSwitcher';
 import { searchCreationActions, searchProjects, substringMatch } from '../lib/sidebarModel';
 import { pinyinMatcher } from '../lib/pinyinSearch';
+import { paletteGroups, paletteTarget, type PaletteTarget, type SidebarSpace } from '../lib/sidebarSpaces';
 import { AgentSessionRow } from './AgentSessionActions';
 import { ProjectAvatar } from './ProjectAvatar';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
@@ -24,12 +25,19 @@ function Highlight({ text, indices }: { text: string; indices: number[] }) {
     ? <mark key={run.start} className="bg-transparent font-semibold text-foreground">{run.text}</mark> : run.text)}</>;
 }
 
-export function QuickSwitcher({ projects, hosts, hostsFirst, onSelectHost, statuses, sessions, snippets, onRunSnippet, terminalActions, onRescan, onClose, onCreate, onCreateGroup, onSelect, onToggle, onNewTerminal, onOpenAgent, onRunCommand }: {
+type Target = PaletteTarget<ProjectConfig, SshHost>;
+
+export function QuickSwitcher({ projects, hosts, space, remoteEnabled, current, onSelectHost, onHostAction, statuses, sessions, snippets, onRunSnippet, terminalActions, onRescan, onClose, onCreate, onCreateGroup, onSelect, onToggle, onNewTerminal, onOpenAgent, onRunCommand }: {
   projects: ProjectConfig[];
+  /** Empty with the remote module off. */
   hosts: SshHost[];
-  /** The sidebar shows SSH hosts: list them before projects, even before typing. */
-  hostsFirst: boolean;
+  /** The sidebar space: its results come first, and are the only ones before typing. */
+  space: SidebarSpace;
+  remoteEnabled: boolean;
+  /** What is open in Bento; the 操作 group acts on it until the user picks a result. */
+  current: Target;
   onSelectHost: (host: SshHost) => void;
+  onHostAction: (action: 'terminal' | 'files' | 'edit', host: SshHost) => void;
   statuses: Record<string, ProjectStatus>;
   sessions: ProjectAgentSession[];
   snippets: Record<string, Snippet[]>;
@@ -47,14 +55,22 @@ export function QuickSwitcher({ projects, hosts, hostsFirst, onSelectHost, statu
 }) {
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>();
-  const [targetId, setTargetId] = useState<string | null>(null);
+  const [chosen, setChosen] = useState<Target>(null);
   const composing = useRef(false);
   const list = useRef<HTMLDivElement>(null);
-  const matches = useMemo(() => searchProjects(projects, query), [projects, query]);
+  const groups = paletteGroups(space, remoteEnabled, query);
+  const showProjects = groups.includes('projects');
+  const showHosts = groups.includes('hosts');
+  const matches = useMemo(() => showProjects ? searchProjects(projects, query) : [], [projects, query, showProjects]);
+  const hostMatches = useMemo(() => showHosts ? searchHosts(hosts, query) : [], [hosts, query, showHosts]);
+  const topProject: Target = matches[0] ? { kind: 'project', project: matches[0].project } : null;
+  const topHost: Target = hostMatches[0] ? { kind: 'host', host: hostMatches[0].host } : null;
+  const selected = paletteTarget({ chosen, query, current, top: groups[0] === 'hosts' ? topHost ?? topProject : topProject ?? topHost });
+  const target = selected?.kind === 'project' ? selected.project : undefined;
+  const targetHost = selected?.kind === 'host' ? selected.host : undefined;
   const sessionOptions = useMemo(() => quickSwitcherSessionOptions(projects, sessions, query, onOpenAgent), [projects, sessions, query, onOpenAgent]);
   const creationActions = useMemo(() => searchCreationActions(query), [query]);
   const creationFirst = query.trim().length > 0 && creationActions.some(action => !action.pinyin);
-  const target = matches.find(match => match.project.id === targetId)?.project ?? matches[0]?.project;
   const running = target && ['running', 'starting'].includes(statuses[target.id]);
   const canToggle = !!target && (target.runnable || !!running);
   const name = target?.displayName || target?.name;
@@ -78,6 +94,11 @@ export function QuickSwitcher({ projects, hosts, hostsFirst, onSelectHost, statu
     return direct || matchesPinyin(action.label) ? [{ ...action, pinyin: !direct }] : [];
   });
   const actions = [
+    ...(targetHost && !creationFirst ? [
+      { id: 'host-terminal', label: `在 ${targetHost.name} 中新建终端`, icon: Terminal, key: '⌘T', run: () => onHostAction('terminal', targetHost), indices: [] as number[] },
+      { id: 'host-files', label: `打开 ${targetHost.name} 的文件管理`, icon: FolderOpen, key: '', run: () => onHostAction('files', targetHost), indices: [] as number[] },
+      { id: 'host-edit', label: `编辑主机 ${targetHost.name}…`, icon: Pencil, key: '', run: () => onHostAction('edit', targetHost), indices: [] as number[] },
+    ] : []),
     ...(target && !creationFirst ? [
       ...(canToggle ? [{ id: 'toggle', label: `${running ? '停止' : '启动'} ${name}`, icon: running ? Square : Play, key: '⌘↵', run: () => onToggle(target), indices: [] as number[] }] : []),
       { id: 'terminal', label: `在 ${name} 中新建终端`, icon: Terminal, key: '⌘T', run: () => onNewTerminal(target), indices: [] as number[] },
@@ -92,10 +113,10 @@ export function QuickSwitcher({ projects, hosts, hostsFirst, onSelectHost, statu
     ].sort((a, b) => Number(a.pinyin) - Number(b.pinyin)),
   ];
   const projectOptions = matches.map(match => ({ ...match, id: `project:${match.project.id}`, run: () => onSelect(match.project) }));
-  const hostMatches = useMemo(() => query.trim() || hostsFirst ? searchHosts(hosts, query) : [], [hosts, query, hostsFirst]);
   const hostOptions = hostMatches.map(match => ({ ...match, id: `host:${match.host.id}`, run: () => onSelectHost(match.host) }));
-  const options = creationFirst ? [...actions, ...(hostsFirst ? [...hostOptions, ...projectOptions] : [...projectOptions, ...hostOptions]), ...sessionOptions]
-    : [...(hostsFirst ? [...hostOptions, ...projectOptions] : [...projectOptions, ...hostOptions]), ...sessionOptions, ...actions];
+  const hostsFirst = groups[0] === 'hosts';
+  const results = hostsFirst ? [...hostOptions, ...projectOptions] : [...projectOptions, ...hostOptions];
+  const options = creationFirst ? [...actions, ...results, ...sessionOptions] : [...results, ...sessionOptions, ...actions];
   const listOffset = creationFirst ? actions.length : 0;
   const projectOffset = listOffset + (hostsFirst ? hostOptions.length : 0);
   const hostOffset = listOffset + (hostsFirst ? 0 : projectOptions.length);
@@ -104,15 +125,17 @@ export function QuickSwitcher({ projects, hosts, hostsFirst, onSelectHost, statu
   const activeIndex = Math.max(0, options.findIndex(option => option.id === selectedId));
   const choose = (index: number) => {
     setSelectedId(options[index].id);
-    const project = projectOptions[index - projectOffset]?.project;
-    if (project) setTargetId(project.id);
+    const project = index >= projectOffset ? projectOptions[index - projectOffset]?.project : undefined;
+    const host = index >= hostOffset ? hostOptions[index - hostOffset]?.host : undefined;
+    if (project) setChosen({ kind: 'project', project });
+    else if (host) setChosen({ kind: 'host', host });
   };
   const activeId = options[activeIndex]?.id;
   useEffect(() => { list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' }); }, [activeIndex, activeId]);
-  const projectResults = ((matches.length > 0 || (!actions.length && !sessionOptions.length && !hostOptions.length)) && <div className="h1-form-section" role="group" aria-label="项目">
+  const projectResults = showProjects && ((matches.length > 0 || (!actions.length && !sessionOptions.length && !hostOptions.length)) && <div className="h1-form-section" role="group" aria-label="项目">
           <p className="h1-group-title px-2.5 pb-1 pt-3">项目 <span className="ml-1 tabular-nums opacity-60">{matches.length}</span></p>
           <div className="h1-group h1-palette-options">
-          {!matches.length && <p role="status" className="px-4 py-8 text-center text-sm text-muted-foreground">没有匹配的项目</p>}
+          {!matches.length && <p role="status" className="px-4 py-8 text-center text-sm text-muted-foreground">{showHosts ? '没有匹配的项目或主机' : '没有匹配的项目'}</p>}
           {projectOptions.map((match, index) => {
             const project = match.project;
             const status = statuses[project.id] || 'stopped';
@@ -136,9 +159,10 @@ export function QuickSwitcher({ projects, hosts, hostsFirst, onSelectHost, statu
           })}
           </div>
         </div>);
-  const hostResults = hostOptions.length > 0 && <div className="h1-form-section" role="group" aria-label="远程主机">
-    <p className="h1-group-title px-2.5 pb-1 pt-3">远程主机 <span className="ml-1 tabular-nums opacity-60">{hostOptions.length}</span></p>
+  const hostResults = showHosts && (hostOptions.length > 0 || (hostsFirst && !query.trim())) && <div className="h1-form-section" role="group" aria-label="主机">
+    <p className="h1-group-title px-2.5 pb-1 pt-3">主机 <span className="ml-1 tabular-nums opacity-60">{hostOptions.length}</span></p>
     <div className="h1-group h1-palette-options">
+      {!hostOptions.length && <p role="status" className="px-4 py-8 text-center text-sm text-muted-foreground">还没有远程主机</p>}
       {hostOptions.map((match, index) => {
         const optionIndex = hostOffset + index;
         const target = hostTarget(match.host);
@@ -202,22 +226,24 @@ export function QuickSwitcher({ projects, hosts, hostsFirst, onSelectHost, statu
           if (!event.repeat) onCreate();
         } else if (command && (event.key === 'Enter' || event.key.toLowerCase() === 't')) {
           event.preventDefault(); event.stopPropagation();
-          if (!event.repeat && target && (event.key !== 'Enter' || canToggle)) (event.key === 'Enter' ? onToggle : onNewTerminal)(target);
+          if (event.repeat) return;
+          if (targetHost) { if (event.key !== 'Enter') onHostAction('terminal', targetHost); }
+          else if (target && (event.key !== 'Enter' || canToggle)) (event.key === 'Enter' ? onToggle : onNewTerminal)(target);
         } else if (!event.metaKey && !event.ctrlKey && !event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown' || (event.key === 'Enter' && !event.shiftKey))) {
           event.preventDefault(); event.stopPropagation();
           const next = quickSwitcherResultKey(event.key, event.repeat, activeIndex, options);
           if (next !== undefined) choose(next);
         }
       }}>
-      <DialogHeader className="sr-only"><DialogTitle>快速切换</DialogTitle><DialogDescription>搜索项目或 AI 会话，使用方向键选择结果或操作。</DialogDescription></DialogHeader>
+      <DialogHeader className="sr-only"><DialogTitle>快速切换</DialogTitle><DialogDescription>搜索项目、主机或 AI 会话，使用方向键选择结果或操作。</DialogDescription></DialogHeader>
       <div className="flex items-center gap-3 border-b px-4 py-3">
         <Search className="size-[18px] shrink-0 text-muted-foreground" />
         <Input autoFocus role="combobox" aria-label="快速切换" aria-expanded="true" aria-autocomplete="list" aria-controls="quick-switcher-results"
           aria-activedescendant={options.length ? `quick-option-${activeIndex}` : undefined} data-quick-switcher-input
-          placeholder={hostsFirst ? '搜索主机、项目或 AI 会话…' : '搜索项目名称、路径、端口、主机或 AI 会话…'} value={query}
+          placeholder={!remoteEnabled ? '搜索项目名称、路径、端口或 AI 会话…' : space === 'hosts' ? '搜索主机、项目或 AI 会话…' : '搜索项目、主机或 AI 会话…'} value={query}
           className="h-8 min-w-0 border-0 bg-transparent px-0 text-base shadow-none focus-visible:ring-0"
           onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
-          onChange={event => { setQuery(event.target.value); setSelectedId(undefined); setTargetId(null); }} />
+          onChange={event => { setQuery(event.target.value); setSelectedId(undefined); setChosen(null); }} />
         <button onClick={onClose} className="button-neutral rounded-full px-2 py-0.5 text-[10px]" aria-label="关闭快速切换">esc</button>
       </div>
       <div ref={list} id="quick-switcher-results" role="listbox" aria-label="项目、AI 会话与操作" className="max-h-[min(58vh,460px)] overflow-y-auto px-3 pb-3">

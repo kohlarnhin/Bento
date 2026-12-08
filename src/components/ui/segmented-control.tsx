@@ -9,7 +9,7 @@ interface Segment<T extends string> {
   title?: string;
   onContextMenu?: MouseEventHandler<HTMLButtonElement>;
   accessory?: ReactNode;
-  attributes?: { 'data-sidebar-filter'?: T; 'data-type'?: T };
+  attributes?: { 'data-sidebar-filter'?: T; 'data-type'?: T; 'data-sidebar-space'?: T; 'data-host-filter'?: T };
 }
 
 export function SegmentedControl<T extends string>({ options, value, onChange, label, labelledBy, className, disabled }: {

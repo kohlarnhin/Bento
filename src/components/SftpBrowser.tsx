@@ -13,6 +13,7 @@ import {
   baseName, breadcrumbs, formatMode, formatModified, formatSize, hostTarget, isDisconnectedError, isPermissionError, joinRemote, parentPath,
   sudoWriteTitle, transferPercent, uploadConflicts, validateEntryName, validateTypedPath, visibleEntries,
 } from '../lib/remoteHosts';
+import { setFilesConnected } from '../lib/remoteSessions';
 import { canEdit, entryAction } from '../lib/remoteEditor';
 import { cn } from '../lib/utils';
 import Button from './ui/button';
@@ -447,6 +448,11 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
 
   useEffect(() => { onPhase?.(phase, message); }, [onPhase, phase, message]);
   useEffect(() => { if (phase === 'disconnected' || phase === 'error') setSudo(false); }, [phase, setSudo]);
+  // The sidebar's 已连接 filter and the dot on 「主机」 count a host with a live file connection.
+  useEffect(() => {
+    if (phase === 'ready') setFilesConnected(hostId, true);
+    else if (phase === 'disconnected' || phase === 'error') setFilesConnected(hostId, false);
+  }, [phase, hostId]);
   const downloadRef = useRef(download);
   downloadRef.current = download;
   useEffect(() => {

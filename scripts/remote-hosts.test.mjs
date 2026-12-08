@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  baseName, breadcrumbs, chooseExisting, emptyHostDraft, formatMode, formatModified, formatSize, hostSections, hostTarget, hostToDraft,
+  baseName, breadcrumbs, chooseExisting, emptyHostDraft, formatMode, formatModified, formatSize, hostTarget, hostToDraft,
   importButtonLabel, importCounts, importSummary, isDisconnectedError, isPermissionError, isRemoteTerminal, isSudoExpired, sudoWriteTitle,
   validateTypedPath, joinRemote, parentPath, parsePort, remoteTerminalId, termiusStats, transferPercent,
   uploadConflicts, validateEntryName, validateHostDraft, visibleEntries,
@@ -39,15 +39,6 @@ test('Port field accepts blanks as 22 and rejects anything outside 1–65535', (
   assert.equal(parsePort(''), 22);
   assert.equal(parsePort(' 2222 '), 2222);
   for (const text of ['0', '65536', '22a', '-1', '1.5']) assert.equal(parsePort(text), null, text);
-});
-
-test('Host sections put ungrouped hosts first, sort groups and filter by any field', () => {
-  const hosts = [host('a', { group: '生产' }), host('b'), host('c', { group: '测试' }), host('d', { group: '生产', username: 'deploy' })];
-  assert.deepEqual(hostSections(hosts).map(section => [section.group, section.hosts.map(item => item.id)]),
-    [[null, ['b']], ['测试', ['c']], ['生产', ['a', 'd']]]);
-  assert.deepEqual(hostSections(hosts, 'DEPLOY').map(section => section.hosts.map(item => item.id)), [['d']]);
-  assert.deepEqual(hostSections(hosts, '测试').map(section => section.group), ['测试']);
-  assert.deepEqual(hostSections([], 'x'), []);
 });
 
 test('Sizes, permissions and times are compact', () => {

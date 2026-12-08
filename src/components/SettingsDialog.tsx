@@ -125,6 +125,11 @@ function GeneralSettings({ settings }: { settings: SettingsController }) {
       </SettingsRow>
       <FeatureRow settings={settings} feature="tray.enabled" id="settings-show-tray" label="在菜单栏显示" />
     </SettingsGroup>
+
+    <SettingsGroup id="settings-modules-group" title="功能">
+      <FeatureRow settings={settings} feature="remote.enabled" id="settings-remote-hosts" label="远程主机（SSH）"
+        description="在侧栏显示「项目 | 主机」切换，用 SSH 打开服务器终端、管理文件。关闭只是隐藏，主机、钥匙串里的密码和已打开的终端都会保留" />
+    </SettingsGroup>
   </>;
 }
 

@@ -590,6 +590,23 @@
   .sidebar-footer { display: flex; flex: none; align-items: center; gap: 8px; }
   .sidebar-footer button { height: 36px; font-size: 13px; }
   .sidebar-footer .sidebar-settings { width: 36px; flex: none; padding: 0; }
+  /* 添加项目 / 添加主机 with a 「⌄」 for the other ways to add (分组, 远程主机, 导入). */
+  .sidebar-add-split { display: flex; gap: 1px; }
+  .sidebar-add-split .sidebar-add-main { border-radius: 999px 0 0 999px; }
+  .sidebar-add-split .sidebar-add-more { width: 30px; flex: none; padding: 0 2px 0 0; border-radius: 0 999px 999px 0; }
+  .sidebar-add-split .sidebar-add-more svg { width: 14px; height: 14px; color: hsl(var(--muted-foreground)); }
+  /* 项目 | 主机 sits in the traffic-light row, after the window buttons. */
+  .sidebar-chrome:has(.sidebar-spaces) { justify-content: space-between; gap: 8px; padding-inline-start: 62px; }
+  .sidebar-spaces { flex: 0 1 auto; min-width: 0; padding: 2px; }
+  .sidebar-spaces .segmented-option { flex: 1 0 auto; gap: 3px; padding: 2px 11px; font-size: 12px; line-height: 18px; white-space: nowrap; }
+  .sidebar-space-dot { width: 5px; height: 5px; flex: none; border-radius: 999px; background: rgb(52 199 89); }
+  .dark .sidebar-space-dot { background: rgb(48 209 88); }
+  /* Termius 「父/子」 groups: a nested group sits under its parent with a short branch line. */
+  .sidebar-host-subgroup { padding-top: 6px; }
+  .sidebar-host-subgroup > .sidebar-group-heading { padding-inline-start: calc(10px + var(--host-depth, 1) * 12px); }
+  .sidebar-host-subgroup > .sidebar-project-list { padding-inline-start: calc(var(--host-depth, 1) * 8px); }
+  .sidebar-host-branch { width: 7px; height: 7px; flex: none; margin-top: -5px; border-inline-start: 1px solid currentColor; border-bottom: 1px solid currentColor;
+    border-end-start-radius: 2px; opacity: .55; }
 
   .segmented-control {
     position: relative;

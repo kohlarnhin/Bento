@@ -18,6 +18,9 @@ pub const SHOW_PET_TOP: &str = "pet.top.enabled";
 pub const SHOW_PET_CORNER: &str = "pet.corner.enabled";
 /// Main window size tier, changed only through `window_size::select` so the window follows.
 const WINDOW_SIZE: &str = "window.size";
+/// 「远程主机（SSH）」 module. Unset until the app decides it once from the saved hosts
+/// (on with any host, off without; see src/lib/sidebarSpaces.ts), then only the user changes it.
+pub const REMOTE_ENABLED: &str = "remote.enabled";
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -83,6 +86,8 @@ pub struct Settings {
     show_pet_top: bool,
     #[serde(rename = "pet.corner.enabled")]
     show_pet_corner: bool,
+    #[serde(rename = "remote.enabled")]
+    remote_enabled: Option<bool>,
 }
 
 pub fn enabled(conn: &Connection, key: &str) -> Result<bool, String> {
@@ -90,6 +95,14 @@ pub fn enabled(conn: &Connection, key: &str) -> Result<bool, String> {
         "SELECT value FROM settings WHERE key = ?1", [key], |row| row.get(0),
     ).optional().map_err(|error| error.to_string())?;
     Ok(saved.as_deref() != Some("false"))
+}
+
+/// A saved on/off switch, or None when it was never saved.
+pub fn saved_switch(conn: &Connection, key: &str) -> Result<Option<bool>, String> {
+    let saved: Option<String> = conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1", [key], |row| row.get(0),
+    ).optional().map_err(|error| error.to_string())?;
+    Ok(saved.map(|value| value != "false"))
 }
 
 pub fn read(conn: &Connection) -> Result<Settings, String> {
@@ -111,6 +124,7 @@ pub fn read(conn: &Connection) -> Result<Settings, String> {
         show_pet: enabled(conn, SHOW_PET)?,
         show_pet_top: enabled(conn, SHOW_PET_TOP)?,
         show_pet_corner: enabled(conn, SHOW_PET_CORNER)?,
+        remote_enabled: saved_switch(conn, REMOTE_ENABLED)?,
     })
 }
 
@@ -187,7 +201,7 @@ pub fn set(conn: &Connection, key: &str, value: Value) -> Result<(), String> {
                 .ok_or("外观必须是跟随系统、浅色或深色")?;
             save(conn, key, choice)
         }
-        QUICK_COMMANDS | COMMAND_NOTICES | AGENT_NOTICES | PROGRAM_NOTICES | SHOW_TRAY | SHOW_PET | SHOW_PET_TOP | SHOW_PET_CORNER => {
+        QUICK_COMMANDS | COMMAND_NOTICES | AGENT_NOTICES | PROGRAM_NOTICES | SHOW_TRAY | SHOW_PET | SHOW_PET_TOP | SHOW_PET_CORNER | REMOTE_ENABLED => {
             let enabled = value.as_bool().ok_or("该设置只能开启或关闭")?;
             save(conn, key, if enabled { "true" } else { "false" })
         }
@@ -281,7 +295,7 @@ mod tests {
         assert_eq!(read(&conn).unwrap(), Settings { terminal_font_size: 14, terminal_max_per_project: 2,
             autostart_default_applied: false, appearance: Appearance::System,
             quick_commands: true, command_notices: true, agent_notices: true, program_notices: true, show_tray: true, show_pet: true,
-            show_pet_top: true, show_pet_corner: true });
+            show_pet_top: true, show_pet_corner: true, remote_enabled: None });
         set(&conn, FONT_SIZE, json!(18)).unwrap();
         assert_eq!(read(&conn).unwrap().terminal_font_size, 18);
         assert_eq!(project_rows(&conn), before);
@@ -293,7 +307,7 @@ mod tests {
     fn every_switch_read_can_be_set() {
         let conn = Connection::open_in_memory().unwrap();
         crate::init_db(&conn).unwrap();
-        for key in [QUICK_COMMANDS, COMMAND_NOTICES, AGENT_NOTICES, PROGRAM_NOTICES, SHOW_TRAY, SHOW_PET, SHOW_PET_TOP, SHOW_PET_CORNER] {
+        for key in [QUICK_COMMANDS, COMMAND_NOTICES, AGENT_NOTICES, PROGRAM_NOTICES, SHOW_TRAY, SHOW_PET, SHOW_PET_TOP, SHOW_PET_CORNER, REMOTE_ENABLED] {
             set(&conn, key, json!(false)).unwrap_or_else(|error| panic!("{key}: {error}"));
             assert!(!enabled(&conn, key).unwrap(), "{key}");
             assert_eq!(serde_json::to_value(read(&conn).unwrap()).unwrap()[key], json!(false), "{key}");
@@ -302,6 +316,18 @@ mod tests {
             assert!(set(&conn, key, json!("yes")).is_err(), "{key} only takes a boolean");
         }
         assert_eq!(set(&conn, "pet.nonsense", json!(true)).unwrap_err(), "未知设置");
+    }
+
+    /// The remote module stays unset (null) until the app decides it once, then keeps the saved value.
+    #[test]
+    fn remote_module_is_unset_until_saved() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::init_db(&conn).unwrap();
+        assert_eq!(serde_json::to_value(read(&conn).unwrap()).unwrap()[REMOTE_ENABLED], serde_json::Value::Null);
+        set(&conn, REMOTE_ENABLED, json!(true)).unwrap();
+        assert_eq!(read(&conn).unwrap().remote_enabled, Some(true));
+        set(&conn, REMOTE_ENABLED, json!(false)).unwrap();
+        assert_eq!(read(&conn).unwrap().remote_enabled, Some(false));
     }
 
     #[test]

@@ -4,7 +4,7 @@ import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { DragDropEvent } from '@tauri-apps/api/webview';
-import { FolderPlus } from 'lucide-react';
+import { FolderPlus, Server } from 'lucide-react';
 import { toast } from 'sonner';
 import { TooltipProvider } from './components/ui/tooltip';
 import { ProjectCard } from './components/ProjectCard';
@@ -28,7 +28,10 @@ import { GroupDialog } from './components/GroupDialog';
 import { RemoteHostView, type RemoteView } from './components/RemoteHostView';
 import { RemoteHostDeleteDialog, RemoteHostDialog, RemoteImportDialog } from './components/RemoteHostDialogs';
 import type { RemoteHostAction } from './components/ProjectSidebar';
-import { hostSections, importSummary, isRemoteTerminal, REMOTE_TERMINAL_PREFIX, remoteTerminalId } from './lib/remoteHosts';
+import { importSummary, isRemoteTerminal, REMOTE_TERMINAL_PREFIX, remoteTerminalId } from './lib/remoteHosts';
+import { activeHostIds, effectiveSpace, emptySpaceMemory, hostHeadings, hostNavigation, HOST_FILTER_KEY, loadSidebarState, PINNED_HOSTS_KEY,
+  resolveRemoteModule, savedIdSet, SIDEBAR_SPACE_KEY, SPACE_SHORTCUT_LABEL, toggled, withSearch, type HostFilter, type SidebarSpace, type SpaceMemory } from './lib/sidebarSpaces';
+import { getFilesConnected, setFilesConnected, subscribeFilesConnected } from './lib/remoteSessions';
 import { activeEditor, closeHostDocs, renameHostDocs } from './lib/remoteEditors';
 import Button from './components/ui/button';
 import { Toaster } from './components/ui/sonner';
@@ -41,7 +44,7 @@ import { recordRender } from './lib/renderMetrics';
 import { DEFAULT_TERMINAL_FONT_SIZE, TERMINAL_THEME } from './lib/terminalAppearance';
 import { windowSizeShortcut } from './lib/windowSize';
 import { agentNeedsAttention, agentsByProject, clampTerminalFontSize, firstOpenedTerminalSlot, nextAttentionTarget, terminalSelectionAfterClose } from './lib/terminalUsability';
-import { filterSidebarProjects, savedSidebarFilter, sidebarNavigation, SIDEBAR_FILTER_KEY } from './lib/sidebarModel';
+import { filterSidebarProjects, sidebarNavigation, SIDEBAR_FILTER_KEY, type SidebarFilter } from './lib/sidebarModel';
 import { useProjectGitInfos } from './lib/useGitInfo';
 import { sameServiceStatuses } from './lib/projectServices';
 import {
@@ -72,6 +75,7 @@ let sidebarDragPaths: string[] = [];
 let sidebarDropPending = false;
 const noSnippets: Snippet[] = [];
 const noProjectSnippets: Record<string, Snippet[]> = {};
+const noHosts: SshHost[] = [];
 
 export async function handleSidebarDragDrop(event: DragDropEvent) {
   const sidebar = document.querySelector<HTMLElement>('aside.app-sidebar');
@@ -158,23 +162,50 @@ export function App() {
   const remoteHost = remote ? hosts.find(host => host.id === remote.hostId) : undefined;
   const remoteHostSlots = remoteHost ? getProjectTerminalSlots(remoteTerminalId(remoteHost.id), terminals) : [];
   const remoteSlot = remoteHost ? (remoteHostSlots.includes(remoteSlots[remoteHost.id]) ? remoteSlots[remoteHost.id] : remoteHostSlots[0]) : undefined;
+  const [hostsLoaded, setHostsLoaded] = useState(false);
   const loadHosts = useCallback(async () => {
-    try { setHosts(await invoke<SshHost[]>('remote_hosts_list')); }
+    try { setHosts(await invoke<SshHost[]>('remote_hosts_list')); setHostsLoaded(true); }
     catch (error) { toast.error(`读取远程主机失败：${error}`); }
   }, []);
+  // 远程主机（SSH） module: decided once from the saved hosts when unset, then only the user changes it.
+  const remoteDecision = settings.fontLoading ? null : resolveRemoteModule(settings.remoteSaved, hostsLoaded ? hosts.length : null);
+  const remoteEnabled = remoteDecision?.enabled ?? false;
+  const remoteDefaultSaved = useRef(false);
+  const { changeFeature } = settings;
+  useEffect(() => {
+    if (!remoteDecision?.persist || remoteDefaultSaved.current) return;
+    remoteDefaultSaved.current = true;
+    void changeFeature('remote.enabled', remoteDecision.enabled);
+  }, [remoteDecision?.persist, remoteDecision?.enabled, changeFeature]);
+  const filesConnected = useSyncExternalStore(subscribeFilesConnected, getFilesConnected);
+  const activeHosts = useMemo(() => activeHostIds(hosts,
+    Object.values(terminals).filter(terminal => terminal.alive && isRemoteTerminal(terminal.projectId)).map(terminal => terminal.projectId.slice(REMOTE_TERMINAL_PREFIX.length)),
+    filesConnected), [hosts, terminals, filesConnected]);
   useEffect(() => { void loadHosts(); }, [loadHosts]);
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
   const [groups, setGroups] = useState<ProjectGroup[]>([]);
   const [snippets, setSnippets] = useState<Record<string, Snippet[]>>({});
   const showQuickCommands = !settings.fontLoading && settings.features['terminal.quickCommands'];
   const visibleSnippets = showQuickCommands ? snippets : noProjectSnippets;
-  const [filter, setFilter] = useState(() => {
-    try { return savedSidebarFilter(localStorage.getItem(SIDEBAR_FILTER_KEY)); }
-    catch { return 'all' as const; }
-  });
+  // The sidebar's two spaces (项目 | 主机). Each keeps its own filter, search and selection.
+  const [initialSidebar] = useState(() => { try { return loadSidebarState(localStorage); } catch { return loadSidebarState(undefined); } });
+  const [filter, setFilter] = useState<SidebarFilter>(initialSidebar.projectFilter);
+  const [chosenSpace, setChosenSpace] = useState<SidebarSpace>(initialSidebar.space);
+  const space = effectiveSpace(chosenSpace, remoteEnabled);
+  const [hostFilter, setHostFilter] = useState<HostFilter>(initialSidebar.hostFilter);
+  const [pinnedHosts, setPinnedHosts] = useState(() => { try { return savedIdSet(localStorage.getItem(PINNED_HOSTS_KEY)); } catch { return new Set<string>(); } });
   useEffect(() => {
     try { localStorage.setItem(SIDEBAR_FILTER_KEY, filter); } catch { /* In-memory fallback. */ }
   }, [filter]);
+  useEffect(() => {
+    try { localStorage.setItem(SIDEBAR_SPACE_KEY, chosenSpace); } catch { /* In-memory fallback. */ }
+  }, [chosenSpace]);
+  useEffect(() => {
+    try { localStorage.setItem(HOST_FILTER_KEY, hostFilter); } catch { /* In-memory fallback. */ }
+  }, [hostFilter]);
+  useEffect(() => {
+    try { localStorage.setItem(PINNED_HOSTS_KEY, JSON.stringify([...pinnedHosts])); } catch { /* In-memory fallback. */ }
+  }, [pinnedHosts]);
   const [quickOpen, setQuickOpen] = useState(false);
   const [quickSessions, setQuickSessions] = useState<ProjectAgentSession[]>([]);
   const loadingQuickSessions = useRef(false);
@@ -236,10 +267,12 @@ export function App() {
   }>({ selection: null, activeSlots: {} });
   const setSelection = useCallback((selection: ProjectSelection) => {
     setRemote(null);
+    setChosenSpace('projects');
     setProjectNavigation(previous => ({ ...previous, selection }));
   }, []);
   const selectTerminalSlot = useCallback((projectId: string, slot: number) => {
     setRemote(null);
+    setChosenSpace('projects');
     setProjectNavigation(previous => ({
       selection: { projectId, view: 'terminal' },
       activeSlots: { ...previous.activeSlots, [projectId]: slot },
@@ -278,7 +311,9 @@ export function App() {
     setFocusedTerminal(previous => previous?.projectId === projectId && previous.slot === slot && previous.left === left &&
       previous.right === right ? previous : { projectId, slot, left, right });
   }, []);
-  const watchedProjectId = quickOpen ? null : remoteHost
+  // The host space with no host open shows a prompt instead of the (hidden) project.
+  const hostPlaceholder = space === 'hosts' && !remoteHost;
+  const watchedProjectId = quickOpen || hostPlaceholder ? null : remoteHost
     ? remote?.view === 'terminal' && remoteSlot !== undefined ? remoteTerminalId(remoteHost.id) : null
     : selection?.view === 'terminal' ? selection.projectId : null;
   const watchedLeft = watchedProjectId ? (remoteHost ? remoteSlot ?? 1 : activeSlots[watchedProjectId] ?? 1) : null;
@@ -318,25 +353,31 @@ export function App() {
       document.removeEventListener('visibilitychange', update);
     };
   }, [watchedProjectId, watchedSlot, watchedLeft, watchedRight, watchedSession]);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searches, setSearches] = useState<SpaceMemory>(emptySpaceMemory);
+  const searchQuery = searches[space];
+  const setProjectSearch = useCallback((query: string) => setSearches(previous => withSearch(previous, 'projects', query)), []);
+  const setHostSearch = useCallback((query: string) => setSearches(previous => withSearch(previous, 'hosts', query)), []);
   const searchInput = useRef<HTMLInputElement>(null);
-  const visibleProjects = useMemo(() => filterSidebarProjects(projects, groups, filter, searchQuery, projectStatuses, attentionProjects, changedProjects),
-    [projects, groups, searchQuery, filter, projectStatuses, attentionProjects, changedProjects]);
+  const visibleProjects = useMemo(() => filterSidebarProjects(projects, groups, filter, searches.projects, projectStatuses, attentionProjects, changedProjects),
+    [projects, groups, searches.projects, filter, projectStatuses, attentionProjects, changedProjects]);
   const shortcutProjects = useMemo(() => visibleProjects.filter(project => !project.archived), [visibleProjects]);
-  // With the SSH filter, ⌘1–9 pick hosts in the order the sidebar lists them.
-  const shortcutHosts = useMemo(() => filter === 'remote' ? hostSections(hosts, searchQuery).flatMap(section => section.hosts) : [],
-    [filter, hosts, searchQuery]);
+  const visibleHostHeadings = useMemo(() => hostHeadings(hosts, { query: searches.hosts, filter: hostFilter, active: activeHosts, pinned: pinnedHosts }),
+    [hosts, searches.hosts, hostFilter, activeHosts, pinnedHosts]);
+  // In the host space, ⌘1–9 pick hosts in the order the sidebar lists them.
+  const shortcutHosts = useMemo(() => hostNavigation(visibleHostHeadings), [visibleHostHeadings]);
   const selectedProject = projects.find(project => project.id === selection?.projectId);
   const currentNavigation = {
-    projects: shortcutProjects, hosts: shortcutHosts, project: remoteHost ? undefined : selectedProject,
-    view: remoteHost ? 'overview' : selection?.view || 'overview', selection, activeSlots,
+    space, remoteEnabled, projects: shortcutProjects, hosts: shortcutHosts, project: remoteHost || hostPlaceholder ? undefined : selectedProject,
+    view: remoteHost || hostPlaceholder ? 'overview' : selection?.view || 'overview', selection, activeSlots,
     terminal: watchedProjectId && watchedSlot ? { projectId: watchedProjectId, slot: watchedSlot } : undefined,
     remote: remoteHost && remote ? { hostId: remoteHost.id, view: remote.view } : undefined,
   };
   const navigation = useRef(currentNavigation);
   navigation.current = currentNavigation;
   const jumpToAttention = useCallback(() => {
-    const target = nextAttentionTarget(Object.values(getTerminalSnapshot()), navigation.current.terminal);
+    // With the remote module off, host terminals keep running but are not jumped to.
+    const target = nextAttentionTarget(Object.values(getTerminalSnapshot())
+      .filter(terminal => navigation.current.remoteEnabled || !isRemoteTerminal(terminal.projectId)), navigation.current.terminal);
     if (!target) { toast('没有等待处理的终端'); return; }
     if (isRemoteTerminal(target.projectId)) {
       const hostId = target.projectId.slice(REMOTE_TERMINAL_PREFIX.length);
@@ -345,11 +386,11 @@ export function App() {
       return;
     }
     if (!navigation.current.projects.some(project => project.id === target.projectId)) {
-      setSearchQuery('');
+      setProjectSearch('');
       setFilter('all');
     }
     selectTerminalSlot(target.projectId, target.slot);
-  }, [selectTerminalSlot]);
+  }, [selectTerminalSlot, setProjectSearch]);
   const [reordering, setReordering] = useState(false);
   const reorderPending = useRef(false);
   const [projectForm, setProjectForm] = useState<{ project?: ProjectConfig; inspection?: ProjectDirInspection; focusPort?: DashboardConflict; scanOnOpen?: boolean } | null>(null);
@@ -462,8 +503,51 @@ export function App() {
     if (action === 'terminal') void openRemoteTerminal(host.id);
     else if (action === 'files') { setActiveLogProject(null); setRemote({ hostId: host.id, view: 'files' }); }
     else if (action === 'edit') { dialogOpen.current = true; setHostForm({ host }); }
+    else if (action === 'pin') setPinnedHosts(previous => toggled(previous, host.id));
     else { dialogOpen.current = true; setDeleteHost(host); }
   }, [openRemoteTerminal]);
+  // Each space remembers what it showed: switching back to 主机 reopens the last host, 项目 the project.
+  const lastRemote = useRef<{ hostId: string; view: RemoteView } | null>(null);
+  useEffect(() => {
+    if (!remoteHost || !remote) return;
+    lastRemote.current = remote;
+    // Opening a host from anywhere (⌘P, a terminal tab, ⌘⇧U) brings its space forward.
+    if (remoteEnabled) setChosenSpace('hosts');
+  }, [remoteHost?.id, remote, remoteEnabled]);
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
+  const changeSpace = useCallback((next: SidebarSpace) => {
+    if (next === 'hosts' && !navigation.current.remoteEnabled) return;
+    setChosenSpace(next);
+    if (next === 'projects') { setRemote(null); return; }
+    const last = lastRemote.current;
+    if (last && hostsRef.current.some(host => host.id === last.hostId)) { setActiveLogProject(null); setRemote(last); }
+  }, []);
+  const lastSpaceToggle = useRef(0);
+  const toggleSpace = useCallback(() => {
+    lastSpaceToggle.current = Date.now();
+    changeSpace(navigation.current.space === 'hosts' ? 'projects' : 'hosts');
+  }, [changeSpace]);
+  // Turning the module off keeps every host, key and open session; a host on screen gives way to the projects.
+  const wasRemoteEnabled = useRef(remoteEnabled);
+  useEffect(() => {
+    const was = wasRemoteEnabled.current;
+    wasRemoteEnabled.current = remoteEnabled;
+    void invoke('set_space_menu_enabled', { enabled: remoteEnabled }).catch(() => undefined);
+    if (!was || remoteEnabled) return;
+    setRemote(null);
+    const live = Object.values(getTerminalSnapshot()).filter(terminal => terminal.alive && isRemoteTerminal(terminal.projectId)).length;
+    if (live) toast(`已隐藏远程主机，${live} 个主机终端仍在后台运行`, { description: '重新打开「远程主机（SSH）」即可回到它们' });
+  }, [remoteEnabled]);
+  const turnOnRemote = useCallback(() => {
+    if (!navigation.current.remoteEnabled) void changeFeature('remote.enabled', true);
+  }, [changeFeature]);
+  /** Clears the host search and filter when they would hide `hostId`, like a project picked in ⌘P. */
+  const revealHost = useCallback((hostId: string) => {
+    if (navigation.current.hosts.some(host => host.id === hostId)) return;
+    setHostSearch('');
+    setHostFilter('all');
+  }, [setHostSearch]);
   const addHost = useCallback((source: 'form' | 'import' | 'termius') => {
     if (dialogOpen.current) return;
     dialogOpen.current = true;
@@ -489,10 +573,10 @@ export function App() {
 
   const openQuickAgent = useCallback((projectId: string, argv: AgentArgv) => {
     closeQuickSwitcher();
-    setSearchQuery('');
+    setProjectSearch('');
     setFilter('all');
     void openAgent(projectId, argv);
-  }, [closeQuickSwitcher, openAgent]);
+  }, [closeQuickSwitcher, openAgent, setProjectSearch]);
 
   useEffect(() => {
     const captured = new Set<string>();
@@ -540,6 +624,15 @@ export function App() {
         if (!event.repeat) void changeWindowSize(sizeTier).then(error => { if (error) toast.error(error); });
         return;
       }
+      // ⌘⇧H switches 项目 / 主机 (also in the Window menu). With the module off it does nothing here.
+      if (event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey && (event.code === 'KeyH' || key === 'h') && navigation.current.remoteEnabled) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.type !== 'keydown') return;
+        captured.add(physicalKey);
+        if (!event.repeat && !dialogOpen.current && !document.querySelector('[role="dialog"][data-state="open"]')) toggleSpace();
+        return;
+      }
       const reveal = event.altKey && !event.shiftKey && (event.code === 'KeyR' || key === 'r');
       if (!event.metaKey || event.ctrlKey || (event.altKey && !reveal)) return;
       const focusShortcut = inTerminal && event.shiftKey && key === 'enter';
@@ -582,17 +675,20 @@ export function App() {
         const projectId = navigation.current.selection?.projectId;
         if (event.repeat) return;
         if (remoteHostId) void openRemoteTerminal(remoteHostId);
-        else if (projectId) void openTerminal(projectId);
+        else if (projectId && navigation.current.space !== 'hosts') void openTerminal(projectId);
       } else if (key === ',') {
         if (project && navigation.current.view === 'overview') openProjectConfig(project);
         else openSettings();
       }
-      else if (key === 'n' && !event.repeat) openCreate();
+      else if (key === 'n' && !event.repeat) {
+        // In the host space ⌘N adds a host, like its footer button.
+        if (navigation.current.space === 'hosts') addHost('form'); else openCreate();
+      }
       else if (key === 'f') {
         if (inTerminal) terminalControls.current?.openFind();
         else { searchInput.current?.focus(); searchInput.current?.select(); }
       }
-      else if (navigation.current.hosts.length) {
+      else if (navigation.current.space === 'hosts') {
         const host = navigation.current.hosts[Number(key) - 1];
         if (host) selectHost(host.id);
       } else {
@@ -614,7 +710,16 @@ export function App() {
       void unlisten.then((stop) => stop());
     };
   }, [openCreate, openSettings, openProjectConfig, handleRevealPath, openQuickSwitcher, openTerminal, openRemoteTerminal, selectHost,
-    selectProject, selectTerminalSlot, changeFontSize, changeWindowSize, toggleFocusMode, toggleSplit, jumpToAttention]);
+    selectProject, selectTerminalSlot, changeFontSize, changeWindowSize, toggleFocusMode, toggleSplit, jumpToAttention, toggleSpace, addHost]);
+
+  useEffect(() => {
+    // The Window menu's 切换项目 / 主机. A ⌘⇧H the page already handled may also reach the menu; skip that echo.
+    const unlisten = listen('bento-toggle-space', () => {
+      if (Date.now() - lastSpaceToggle.current < 400 || dialogOpen.current) return;
+      toggleSpace();
+    });
+    return () => { void unlisten.then(stop => stop()); };
+  }, [toggleSpace]);
 
   useEffect(() => {
     const unlisten = listen('bento-open-settings', openSettings);
@@ -659,7 +764,7 @@ export function App() {
 
   useEffect(() => {
     const unlisten = listen<{ projectId: string; slot?: number | null; terminal?: boolean }>('apphub-select-project', ({ payload }) => {
-      if (!navigation.current.projects.some(project => project.id === payload.projectId)) { setSearchQuery(''); setFilter('all'); }
+      if (!navigation.current.projects.some(project => project.id === payload.projectId)) { setProjectSearch(''); setFilter('all'); }
       const snapshot = Object.values(getTerminalSnapshot());
       const slot = payload.slot ?? (payload.terminal ? firstOpenedTerminalSlot(payload.projectId, snapshot) : undefined);
       if (slot != null && getTerminalSnapshot()[terminalKey(payload.projectId, slot)]?.sessionId) selectTerminalSlot(payload.projectId, slot);
@@ -677,7 +782,7 @@ export function App() {
       const target = await invoke<{ projectId: string; slot: number; sessionId: string } | null>('take_terminal_notification');
       if (!active || !target) return;
       if (getTerminalSnapshot()[terminalKey(target.projectId, target.slot)]?.sessionId !== target.sessionId) return;
-      if (!navigation.current.projects.some(project => project.id === target.projectId)) { setSearchQuery(''); setFilter('all'); }
+      if (!navigation.current.projects.some(project => project.id === target.projectId)) { setProjectSearch(''); setFilter('all'); }
       selectTerminalSlot(target.projectId, target.slot);
     };
     const reportError = (error: unknown) => toast.error(String(error));
@@ -920,7 +1025,7 @@ export function App() {
   const openStopAll = useCallback(() => {
     if (!dialogOpen.current) { dialogOpen.current = true; setStopAllOpen(true); }
   }, []);
-  const inTerminal = !!selectedProject && selection?.view === 'terminal';
+  const inTerminal = !hostPlaceholder && !!selectedProject && selection?.view === 'terminal';
   const focusActive = inTerminal && focusMode;
   const windowSurface = useRef<HTMLDivElement>(null);
   const activeSlot = selectedProject ? activeSlots[selectedProject.id] ?? 1 : 1;
@@ -931,6 +1036,8 @@ export function App() {
       .catch(error => console.warn('Bento traffic lights:', error));
   }, [focusActive]);
   const projectOrder = useMemo(() => sidebarNavigation(projects, groups), [projects, groups]);
+  // ⌘P lists hosts in the host space's order (置顶, groups, 未分组), whatever its search or filter.
+  const paletteHosts = useMemo(() => hostNavigation(hostHeadings(hosts, { pinned: pinnedHosts })), [hosts, pinnedHosts]);
   const quickProjects = useMemo(() => [...projectOrder, ...projects.filter(project => project.archived)], [projectOrder, projects]);
   const slots = selectedProject ? getProjectTerminalSlots(selectedProject.id, terminals) : [];
 
@@ -951,7 +1058,7 @@ export function App() {
             visibleProjects={visibleProjects}
             searchQuery={searchQuery}
             searchInputRef={searchInput}
-            onSearchChange={setSearchQuery}
+            onSearchChange={space === 'hosts' ? setHostSearch : setProjectSearch}
             onReorder={reorderProjects}
             reordering={reordering}
             filter={filter}
@@ -984,7 +1091,15 @@ export function App() {
             availableVersion={updater.update?.version}
             onCheckUpdates={updater.checkNow}
             onOpenSettings={openSettings}
+            remoteEnabled={remoteEnabled}
+            space={space}
+            onSpaceChange={changeSpace}
             hosts={hosts}
+            hostHeadings={visibleHostHeadings}
+            hostFilter={hostFilter}
+            onHostFilterChange={setHostFilter}
+            activeHosts={activeHosts}
+            pinnedHosts={pinnedHosts}
             selectedHostId={remoteHost?.id ?? null}
             onSelectHost={selectHost}
             onHostAction={hostAction}
@@ -995,7 +1110,7 @@ export function App() {
         </div>
 
         <main className="h1-main flex min-h-0 min-w-0 flex-col">
-          {!selectedProject && !remoteHost && <div data-tauri-drag-region className="h-10 shrink-0" aria-hidden="true" />}
+          {(hostPlaceholder || (!selectedProject && !remoteHost)) && <div data-tauri-drag-region className="h-10 shrink-0" aria-hidden="true" />}
           {remoteHost && remote ? (
             <RemoteHostView key={remoteHost.id} host={remoteHost} view={remote.view} activeSlot={remoteSlot} slots={remoteHostSlots}
               terminals={terminals} maxTerminals={settings.maxPerProject} closeActiveTab={closeActiveTab}
@@ -1006,6 +1121,16 @@ export function App() {
               }}
               onNewTerminal={() => openRemoteTerminal(remoteHost.id)}
               onEdit={() => hostAction('edit', remoteHost)} />
+          ) : hostPlaceholder ? (
+            <Empty className="h1-group flex-1" data-host-placeholder>
+              <Server className="size-8 text-muted-foreground" />
+              <EmptyTitle>{hosts.length ? '选择一台主机' : '还没有远程主机'}</EmptyTitle>
+              <EmptyDescription>
+                {hosts.length ? `在左侧点选主机打开 SSH 终端，右键可打开文件管理。⌘1–9 依次打开前 9 台，${SPACE_SHORTCUT_LABEL} 回到项目。`
+                  : '添加一台服务器，或从 SSH 配置文件、Termius 导入。'}
+              </EmptyDescription>
+              {!hosts.length && <Button onClick={() => addHost('form')}>添加主机</Button>}
+            </Empty>
           ) : projects.length === 0 ? (
             <Empty className="h1-group flex-1">
               <FolderPlus className="size-8 text-muted-foreground" />
@@ -1055,8 +1180,16 @@ export function App() {
         </main>
 
         <UpdateDialog updater={updater} projects={managedProjects} terminalCount={terminalCount} />
-        <MotionPresence>{quickOpen && <QuickSwitcher projects={quickProjects} hosts={hosts} hostsFirst={filter === 'remote'}
-          onSelectHost={host => { closeQuickSwitcher(); setSearchQuery(''); if (filter !== 'remote') setFilter('all'); selectHost(host.id); }}
+        <MotionPresence>{quickOpen && <QuickSwitcher projects={quickProjects} hosts={remoteEnabled ? paletteHosts : noHosts} space={space} remoteEnabled={remoteEnabled}
+          current={remoteHost ? { kind: 'host', host: remoteHost } : selectedProject ? { kind: 'project', project: selectedProject } : null}
+          onSelectHost={host => { closeQuickSwitcher(); revealHost(host.id); selectHost(host.id); }}
+          onHostAction={(action, host) => {
+            closeQuickSwitcher();
+            revealHost(host.id);
+            if (action === 'terminal') void openRemoteTerminal(host.id);
+            else if (action === 'files') { setActiveLogProject(null); setRemote({ hostId: host.id, view: 'files' }); }
+            else hostAction(action, host);
+          }}
           statuses={projectStatuses} sessions={quickSessions} onOpenAgent={openQuickAgent}
           snippets={visibleSnippets} onRunSnippet={(project, command) => {
             closeQuickSwitcher(); void handleRunCommand(project.id, command, true);
@@ -1066,13 +1199,13 @@ export function App() {
             onFocus: () => { closeQuickSwitcher(); toggleFocusMode(); },
             onSplit: () => { closeQuickSwitcher(); toggleSplit(); },
           } : undefined}
-          onRescan={selectedProject?.runnable ? () => { closeQuickSwitcher(); openProjectConfig(selectedProject, undefined, true); } : undefined}
+          onRescan={selectedProject?.runnable && !remoteHost && !hostPlaceholder ? () => { closeQuickSwitcher(); openProjectConfig(selectedProject, undefined, true); } : undefined}
           onClose={closeQuickSwitcher}
           onCreate={() => { closeQuickSwitcher(); openCreate(); }}
           onCreateGroup={() => { closeQuickSwitcher(); dialogOpen.current = true; setGroupForm({ action: 'create' }); }}
-          onSelect={project => { closeQuickSwitcher(); setSearchQuery(''); setFilter('all'); selectProject(project.id); }}
+          onSelect={project => { closeQuickSwitcher(); setProjectSearch(''); setFilter('all'); selectProject(project.id); }}
           onToggle={project => { closeQuickSwitcher(); void (['running', 'starting'].includes(projectStatuses[project.id]) ? handleStop(project.id) : handleStart(project.id)); }}
-          onNewTerminal={project => { closeQuickSwitcher(); setSearchQuery(''); setFilter('all'); void openTerminal(project.id); }}
+          onNewTerminal={project => { closeQuickSwitcher(); setProjectSearch(''); setFilter('all'); void openTerminal(project.id); }}
           onRunCommand={(project, command) => { closeQuickSwitcher(); void handleRunCommand(project.id, command); }} />}</MotionPresence>
         <MotionPresence>{groupForm && <GroupDialog group={groupForm.group} deleting={groupForm.action === 'delete'} onClose={() => setGroupForm(null)}
           onSave={async name => {
@@ -1087,12 +1220,13 @@ export function App() {
             setHostForm(null);
             setHosts(previous => previous.some(item => item.id === host.id) ? previous.map(item => item.id === host.id ? host : item) : [...previous, host]);
             renameHostDocs(host.id, host.name);
-            if (!hostForm.host) { setActiveLogProject(null); setRemote({ hostId: host.id, view: 'terminal' }); }
+            if (!hostForm.host) { turnOnRemote(); revealHost(host.id); setActiveLogProject(null); setRemote({ hostId: host.id, view: 'terminal' }); }
             toast.success(hostForm.host ? '已保存' : `已添加「${host.name}」`);
           }} />}</MotionPresence>
         <MotionPresence>{importOpen && <RemoteImportDialog initialSource={importOpen} onClose={() => setImportOpen(null)} onImported={result => {
           setImportOpen(null);
           void loadHosts();
+          if (result.added.length || result.updated.length) { turnOnRemote(); setChosenSpace('hosts'); setRemote(null); }
           toast.success(importSummary(result));
         }} />}</MotionPresence>
         <MotionPresence>{deleteHost && <RemoteHostDeleteDialog host={deleteHost} onClose={() => setDeleteHost(null)} onDeleted={() => {
@@ -1100,6 +1234,8 @@ export function App() {
           setDeleteHost(null);
           setHosts(previous => previous.filter(host => host.id !== id));
           closeHostDocs(id);
+          setFilesConnected(id, false);
+          setPinnedHosts(previous => previous.has(id) ? toggled(previous, id) : previous);
           setRemote(current => current?.hostId === id ? null : current);
         }} />}</MotionPresence>
         <MotionPresence>{settingsOpen && !updater.isModalOpen && <SettingsDialog settings={settings} updater={updater} permissions={permissions}

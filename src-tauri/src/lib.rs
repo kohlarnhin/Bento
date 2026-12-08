@@ -24,6 +24,7 @@ mod pet;
 mod git;
 mod settings;
 mod window_size;
+mod sidebar_space;
 mod permissions;
 mod snippets;
 mod sidebar;
@@ -701,6 +702,7 @@ pub fn run() {
         .manage(terminal_notifications::PendingNotification::default())
         .manage(remote::RemoteState::default())
         .manage(window_size::WindowSizeMenu::default())
+        .manage(sidebar_space::SpaceMenu::default())
         .setup(|app| {
             app.manage(terminal::TerminalManager::for_app(app.handle().clone()));
             terminal_notifications::install(app.handle());
@@ -796,6 +798,7 @@ pub fn run() {
         settings::set_setting,
         window_size::get_window_size,
         window_size::set_window_size,
+        sidebar_space::set_space_menu_enabled,
         permissions::permissions_status,
         permissions::permission_request,
         permissions::permission_recheck,

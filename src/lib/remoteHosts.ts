@@ -85,23 +85,6 @@ export function importSummary(result: SshImportResult): string {
   return added ? `已导入 ${added} 台主机` : '没有需要导入的主机';
 }
 
-export interface HostSection { group: string | null; hosts: SshHost[] }
-
-/** Hosts matching `query`, ungrouped first and then by group name, keeping saved order inside. */
-export function hostSections(hosts: SshHost[], query = ''): HostSection[] {
-  const needle = query.trim().toLowerCase();
-  const matches = needle ? hosts.filter(host => [host.name, host.address, host.username, host.configAlias ?? '', host.group ?? '']
-    .some(value => value.toLowerCase().includes(needle))) : hosts;
-  const sections = new Map<string | null, SshHost[]>();
-  for (const host of matches) {
-    const group = host.group?.trim() || null;
-    sections.set(group, [...(sections.get(group) ?? []), host]);
-  }
-  return [...sections.entries()]
-    .sort(([a], [b]) => a === null ? -1 : b === null ? 1 : a.localeCompare(b, 'zh-Hans-CN'))
-    .map(([group, hosts]) => ({ group, hosts }));
-}
-
 export interface HostMatch { host: SshHost; name: number[]; target: number[]; rank: number }
 
 /** Hosts for the ⌘P palette: name matches first, then the user@address target, group or ssh alias,

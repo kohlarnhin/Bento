@@ -5,12 +5,13 @@ export function projectInitial(name: string) {
   return Array.from(name.trim().normalize('NFC'))[0]?.toLocaleUpperCase() || '?';
 }
 
-/** `remote` shows only the SSH hosts. */
-export type SidebarFilter = 'all' | 'running' | 'pinned' | 'remote' | 'attention' | 'changes';
+/** Filters of the project space. Hosts have their own space and filters (see sidebarSpaces). */
+export type SidebarFilter = 'all' | 'running' | 'pinned' | 'attention' | 'changes';
 export const SIDEBAR_FILTER_KEY = 'bento.sidebar.filter';
 
+/** Anything else, including the 「SSH」 filter of v0.6.3–v0.6.8, reads as 全部. */
 export function savedSidebarFilter(value: string | null): SidebarFilter {
-  return value === 'running' || value === 'pinned' || value === 'remote' || value === 'attention' || value === 'changes' ? value : 'all';
+  return value === 'running' || value === 'pinned' || value === 'attention' || value === 'changes' ? value : 'all';
 }
 
 export function matchesSidebarFilter(project: ProjectConfig, filter: SidebarFilter, statuses: Record<string, ProjectStatus>, attention: ReadonlySet<string>, changes: ReadonlySet<string>) {
@@ -18,7 +19,6 @@ export function matchesSidebarFilter(project: ProjectConfig, filter: SidebarFilt
   if (filter === 'pinned') return !!project.pinned;
   if (filter === 'attention') return attention.has(project.id);
   if (filter === 'changes') return changes.has(project.id);
-  if (filter === 'remote') return false;
   return true;
 }
 
@@ -28,11 +28,6 @@ export function filterSidebarProjects(projects: ProjectConfig[], groups: Project
   return sidebarSections(projects.filter(project => matchesSidebarFilter(project, filter, statuses, attention, changes) &&
     (!search || [project.displayName, project.name, project.path, project.port?.toString()].some(value =>
       value?.toLowerCase().includes(search)))), groups).flatMap(section => section.projects);
-}
-
-/** Which parts of the sidebar a filter shows. */
-export function sidebarShows(filter: SidebarFilter) {
-  return { projects: filter !== 'remote', hosts: filter === 'all' || filter === 'remote' };
 }
 
 export interface SidebarSection {
