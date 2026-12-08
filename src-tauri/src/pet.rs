@@ -73,6 +73,16 @@ const LAYOUT_EVERY: u32 = 8;
 static LAST_FRONT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// When the frontmost state last changed (ms), to keep re-placing while windows settle.
 static FLIPPED_AT: AtomicU64 = AtomicU64::new(0);
+/// How long closing the pet waits before tearing its windows down: long enough for the event
+/// that asked (a click in the pet's own menu, which AppKit is still unwinding, or the settings
+/// switch) to finish, so a window is never destroyed from inside its own callback.
+const CLOSE_DELAY: Duration = Duration::from_millis(250);
+/// The corner pet's window class is swapped for a non-activating NSPanel subclass while it
+/// lives; the original class is put back before the window is destroyed.
+#[cfg(target_os = "macos")]
+static PANEL_CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+#[cfg(target_os = "macos")]
+static ORIGINAL_CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 const COMPLETION_TTL_MS: u64 = 3 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,11 +262,25 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let state = app.state::<PetState>();
     state.enabled.store(enabled, Ordering::SeqCst);
     if !enabled {
+        // Closing used to destroy both windows right here. When it was asked from the pet's own
+        // menu (「隐藏桌宠」), AppKit was still inside that menu, anchored on the pet's view, and
+        // the corner window still had its swapped-in panel class: destroying it then crashed
+        // Bento. The windows now stop taking clicks at once and are torn down on the main
+        // thread a moment later, see `close_windows`.
+        state.dragging.store(false, Ordering::SeqCst);
+        *lock(&state.corner_grab) = None;
+        *lock(&state.drag_label) = None;
         for label in LABELS {
             if let Some(window) = app.get_webview_window(label) {
-                window.destroy().map_err(|error| error.to_string())?;
+                let _ = window.set_ignore_cursor_events(true);
             }
         }
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(CLOSE_DELAY).await;
+            let inner = handle.clone();
+            let _ = handle.run_on_main_thread(move || close_windows(&inner));
+        });
         *lock(&state.dock) = None;
         *lock(&state.on_bento) = None;
         *lock(&state.last_set) = None;
@@ -309,6 +333,62 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<(), String> {
     });
     start_loop(app);
     Ok(())
+}
+
+/// Tears the pet windows down (main thread). Skipped when the pet was switched back on in the
+/// meantime; every step is fallible and only logged, never a panic.
+fn close_windows(app: &AppHandle) {
+    let Some(state) = app.try_state::<PetState>() else { return; };
+    if state.enabled.load(Ordering::SeqCst) {
+        return;
+    }
+    for label in LABELS {
+        let Some(window) = app.get_webview_window(label) else { continue; };
+        prepare_close(&window);
+        if let Err(error) = window.destroy() {
+            eprintln!("Bento pet: closing {label} failed: {error}");
+        }
+    }
+    lock(&state.ignoring).clear();
+    lock(&state.shown).clear();
+    lock(&state.regions).clear();
+    lock(&state.gaze).clear();
+}
+
+/// Undo what Bento did to the native windows before Tauri destroys them: take the pet off
+/// Bento's window (it is a child window there), order it out, and give the corner window its
+/// own class back (with the non-activating panel style removed first).
+#[cfg(target_os = "macos")]
+fn prepare_close(window: &WebviewWindow) {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_app_kit::{NSWindow, NSWindowStyleMask};
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    let Ok(ns) = window.ns_window() else { return; };
+    if ns.is_null() {
+        return;
+    }
+    // SAFETY: a live NSWindow owned by Tauri (not destroyed yet), used on the main thread; the
+    // class restored is the one it had before `make_nonactivating` swapped it.
+    unsafe {
+        let native = &*(ns as *const NSWindow);
+        if let Some(parent) = native.parentWindow() {
+            parent.removeChildWindow(native);
+        }
+        native.orderOut(None);
+        if let (Some(&panel), Some(&original)) = (PANEL_CLASS.get(), ORIGINAL_CLASS.get()) {
+            if objc2::ffi::object_getClass(ns as *const AnyObject) as usize == panel {
+                native.setStyleMask(native.styleMask() & !NSWindowStyleMask::NonactivatingPanel);
+                objc2::ffi::object_setClass(ns as *mut AnyObject, original as *const AnyClass);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_close(window: &WebviewWindow) {
+    let _ = window.hide();
 }
 
 fn start_loop(app: &AppHandle) {
@@ -475,8 +555,6 @@ fn make_nonactivating(window: &WebviewWindow) {
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
     use objc2::{class, sel};
     use objc2_app_kit::{NSWindow, NSWindowStyleMask};
-    use std::sync::OnceLock;
-    static PANEL: OnceLock<usize> = OnceLock::new();
 
     if objc2::MainThreadMarker::new().is_none() {
         return;
@@ -488,21 +566,37 @@ fn make_nonactivating(window: &WebviewWindow) {
     extern "C-unwind" fn never(_this: &AnyObject, _sel: Sel) -> Bool {
         Bool::NO
     }
-    let panel = *PANEL.get_or_init(|| {
-        let class: &'static AnyClass = AnyClass::get(c"BentoPetPanel").unwrap_or_else(|| {
-            let mut builder = ClassBuilder::new(c"BentoPetPanel", class!(NSPanel)).expect("BentoPetPanel");
-            // SAFETY: the signatures match -canBecomeKeyWindow / -canBecomeMainWindow.
-            unsafe {
-                builder.add_method(sel!(canBecomeKeyWindow), never as extern "C-unwind" fn(_, _) -> _);
-                builder.add_method(sel!(canBecomeMainWindow), never as extern "C-unwind" fn(_, _) -> _);
-            }
-            builder.register()
-        });
-        class as *const AnyClass as usize
-    });
+    let panel = match PANEL_CLASS.get() {
+        Some(panel) => *panel,
+        None => {
+            let class: Option<&'static AnyClass> = AnyClass::get(c"BentoPetPanel").or_else(|| {
+                // No panic here: without the class the pet simply stays an ordinary window.
+                let mut builder = ClassBuilder::new(c"BentoPetPanel", class!(NSPanel))?;
+                // SAFETY: the signatures match -canBecomeKeyWindow / -canBecomeMainWindow.
+                unsafe {
+                    builder.add_method(sel!(canBecomeKeyWindow), never as extern "C-unwind" fn(_, _) -> _);
+                    builder.add_method(sel!(canBecomeMainWindow), never as extern "C-unwind" fn(_, _) -> _);
+                }
+                Some(builder.register())
+            });
+            let Some(class) = class else { return; };
+            *PANEL_CLASS.get_or_init(|| class as *const AnyClass as usize)
+        }
+    };
     // SAFETY: a live NSWindow owned by Tauri on the main thread; NSPanel is an
-    // NSWindow subclass, the same swap tauri-nspanel performs.
+    // NSWindow subclass, the same swap tauri-nspanel performs. The original class is
+    // remembered so `prepare_close` can put it back before the window is destroyed.
     unsafe {
+        let current = objc2::ffi::object_getClass(ns as *const AnyObject) as usize;
+        if current == panel {
+            return;
+        }
+        ORIGINAL_CLASS.get_or_init(|| current);
+        if *ORIGINAL_CLASS.get().unwrap_or(&0) != current {
+            // A window of another class than the one recorded: leave it alone rather than
+            // restore the wrong class later.
+            return;
+        }
         objc2::ffi::object_setClass(ns as *mut AnyObject, panel as *const AnyClass);
         let ns = &*(ns as *const NSWindow);
         ns.setStyleMask(ns.styleMask() | NSWindowStyleMask::NonactivatingPanel);
@@ -913,6 +1007,9 @@ fn mouse_pressed() -> bool {
 
 fn track_pointer(app: &AppHandle) {
     let state = app.state::<PetState>();
+    if !state.enabled.load(Ordering::SeqCst) {
+        return;
+    }
     if state.dragging.load(Ordering::SeqCst) && !mouse_pressed() {
         state.dragging.store(false, Ordering::SeqCst);
         let label = lock(&state.drag_label).take();
@@ -1154,12 +1251,15 @@ pub fn pet_drag_start(app: AppHandle, window: WebviewWindow) {
             tokio::time::sleep(Duration::from_millis(8)).await;
             let state = app.state::<PetState>();
             let Some((dx, dy)) = *lock(&state.corner_grab) else { break; };
-            if !state.dragging.load(Ordering::SeqCst) {
+            if !state.dragging.load(Ordering::SeqCst) || !state.enabled.load(Ordering::SeqCst) {
                 *lock(&state.corner_grab) = None;
                 break;
             }
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
+                if !handle.state::<PetState>().enabled.load(Ordering::SeqCst) {
+                    return;
+                }
                 if let (Some(pet), Ok(cursor)) = (handle.get_webview_window(PET), handle.cursor_position()) {
                     let at = ((cursor.x - dx).round() as i32, (cursor.y - dy).round() as i32);
                     let state = handle.state::<PetState>();

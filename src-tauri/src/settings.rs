@@ -187,7 +187,7 @@ pub fn set(conn: &Connection, key: &str, value: Value) -> Result<(), String> {
                 .ok_or("外观必须是跟随系统、浅色或深色")?;
             save(conn, key, choice)
         }
-        QUICK_COMMANDS | COMMAND_NOTICES | AGENT_NOTICES | PROGRAM_NOTICES | SHOW_TRAY | SHOW_PET => {
+        QUICK_COMMANDS | COMMAND_NOTICES | AGENT_NOTICES | PROGRAM_NOTICES | SHOW_TRAY | SHOW_PET | SHOW_PET_TOP | SHOW_PET_CORNER => {
             let enabled = value.as_bool().ok_or("该设置只能开启或关闭")?;
             save(conn, key, if enabled { "true" } else { "false" })
         }
@@ -285,6 +285,23 @@ mod tests {
         set(&conn, FONT_SIZE, json!(18)).unwrap();
         assert_eq!(read(&conn).unwrap().terminal_font_size, 18);
         assert_eq!(project_rows(&conn), before);
+    }
+
+    /// 「在窗口顶部显示」/「在屏幕右下角显示」 were read but never accepted by `set`, so the
+    /// switches answered 「未知设置」. Every on/off key `read` reports must be settable.
+    #[test]
+    fn every_switch_read_can_be_set() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::init_db(&conn).unwrap();
+        for key in [QUICK_COMMANDS, COMMAND_NOTICES, AGENT_NOTICES, PROGRAM_NOTICES, SHOW_TRAY, SHOW_PET, SHOW_PET_TOP, SHOW_PET_CORNER] {
+            set(&conn, key, json!(false)).unwrap_or_else(|error| panic!("{key}: {error}"));
+            assert!(!enabled(&conn, key).unwrap(), "{key}");
+            assert_eq!(serde_json::to_value(read(&conn).unwrap()).unwrap()[key], json!(false), "{key}");
+            set(&conn, key, json!(true)).unwrap();
+            assert!(enabled(&conn, key).unwrap(), "{key}");
+            assert!(set(&conn, key, json!("yes")).is_err(), "{key} only takes a boolean");
+        }
+        assert_eq!(set(&conn, "pet.nonsense", json!(true)).unwrap_err(), "未知设置");
     }
 
     #[test]
