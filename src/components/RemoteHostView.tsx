@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { Pencil, Plus, RotateCcw, Unplug, X } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
-import type { SshHost } from '../types';
+import type { HostKeyIssue, SshHost } from '../types';
+import { issueKey } from '../lib/hostKey';
+import { HostKeyBanner, TrustConfirmDialog } from './HostKeyNotice';
 import { closeTerminal, getTerminal, getTerminalSnapshot, restartTerminal, terminalKey, type TerminalStatus } from '../lib/terminalRegistry';
 import { hostTarget, remoteTerminalId } from '../lib/remoteHosts';
 import { terminalDisplayNumber } from '../lib/terminalUsability';
@@ -65,6 +68,43 @@ export function RemoteHostView({ host, view, activeSlot, slots, terminals, maxTe
     if (current.alive) setClosing({ slot: target, sessionId: current.sessionId });
     else void close(target, current.sessionId);
   };
+  // A connection that failed on the host key shows what happened above the terminal.
+  const endedKey = slot !== undefined && status?.sessionId && status.alive === false && !status.opening
+    ? issueKey(host.id, slot, status.sessionId) : null;
+  const [hostKey, setHostKey] = useState<{ key: string; issue: HostKeyIssue } | null>(null);
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const [confirmingTrust, setConfirmingTrust] = useState(false);
+  const [trusting, setTrusting] = useState(false);
+  useEffect(() => {
+    if (!endedKey || slot === undefined || !status?.sessionId) return;
+    let cancelled = false;
+    invoke<HostKeyIssue | null>('remote_terminal_host_key', { hostId: host.id, slot, sessionId: status.sessionId })
+      .then(found => { if (!cancelled && found) setHostKey({ key: endedKey, issue: found }); })
+      .catch(error => console.warn('[host-key]', error));
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [endedKey]);
+  const hostKeyIssue = hostKey && hostKey.key === endedKey && dismissedKey !== endedKey ? hostKey.issue : null;
+  const trustHostKey = async () => {
+    if (!hostKeyIssue?.fingerprint || slot === undefined || !status?.sessionId) return;
+    setTrusting(true);
+    try {
+      await invoke('remote_terminal_trust_host_key', { hostId: host.id, fingerprint: hostKeyIssue.fingerprint, keyType: hostKeyIssue.keyType });
+      try {
+        await restartTerminal(terminalId, slot, status.sessionId);
+      } catch (error) {
+        await invoke('remote_terminal_trust_cancel', { hostId: host.id }).catch(() => {});
+        throw error;
+      }
+      setConfirmingTrust(false);
+      requestAnimationFrame(() => getTerminal(terminalId, slot)?.focus());
+    } catch (error) {
+      toast.error(`信任指纹失败：${error}`);
+    } finally {
+      setTrusting(false);
+    }
+  };
+
   const reconnect = async () => {
     if (slot === undefined || !status?.sessionId) return;
     try {
@@ -153,7 +193,10 @@ export function RemoteHostView({ host, view, activeSlot, slots, terminals, maxTe
             <ProjectTerminal project={terminalProject} activeSlot={slot} terminalNumber={terminalDisplayNumber(slots, slot)!}
               interactive={view === 'terminal'} onReady={focusWhenReady} onFocus={ignore} onResize={ignore} />
           </div></div>
-          {status?.alive === false && !status.opening && <div className="remote-ended" role="status" data-remote-ended>
+          {hostKeyIssue && <HostKeyBanner issue={hostKeyIssue} busy={trusting}
+            onTrust={() => { if (hostKeyIssue.kind === 'changed') setConfirmingTrust(true); else void trustHostKey(); }}
+            onDismiss={() => setDismissedKey(endedKey)} />}
+          {status?.alive === false && !status.opening && !hostKeyIssue && <div className="remote-ended" role="status" data-remote-ended>
             <span>连接已结束{status.exitCode != null && status.exitCode !== 0 ? `（退出码 ${status.exitCode}）` : ''}</span>
             <Button size="sm" variant="terminal" onClick={() => { void reconnect(); }}>重新连接</Button>
             <Button size="sm" variant="terminal" onClick={() => requestClose(slot)}>关闭</Button>
@@ -165,6 +208,9 @@ export function RemoteHostView({ host, view, activeSlot, slots, terminals, maxTe
         </div>}
       </div>
     </div>
+
+    <MotionPresence>{confirmingTrust && hostKeyIssue && <TrustConfirmDialog issue={hostKeyIssue} busy={trusting}
+      onConfirm={() => { void trustHostKey(); }} onCancel={() => setConfirmingTrust(false)} />}</MotionPresence>
 
     <MotionPresence>{closing && <Dialog open onOpenChange={open => { if (!open && !busy) setClosing(null); }}>
       <DialogContent hideClose={busy} data-remote-close-confirm>

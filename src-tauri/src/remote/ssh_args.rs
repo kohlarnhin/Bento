@@ -17,6 +17,11 @@ pub fn expand_home(path: &str, home: Option<&str>) -> String {
 }
 
 pub fn ssh_args(host: &SshHost, home: Option<&str>) -> Vec<String> {
+    ssh_args_with(host, home, &[])
+}
+
+/// `ssh_args` with extra options (such as a one-off host key check) placed before the `--`.
+pub fn ssh_args_with(host: &SshHost, home: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut args = vec!["-p".to_string(), host.port.to_string()];
     if !host.username.is_empty() {
         args.extend(["-l".to_string(), host.username.clone()]);
@@ -34,6 +39,7 @@ pub fn ssh_args(host: &SshHost, home: Option<&str>) -> Vec<String> {
         }
         AuthMethod::Auto => {}
     }
+    args.extend(extra.iter().cloned());
     args.push("--".to_string());
     args.push(host.config_alias.clone().unwrap_or_else(|| host.address.clone()));
     args
@@ -73,6 +79,12 @@ mod tests {
         let args = ssh_args(&password, None);
         assert!(args.contains(&"PubkeyAuthentication=no".to_string()));
         assert_eq!(args.last().unwrap(), "203.0.113.7");
+    }
+
+    #[test]
+    fn extra_options_come_before_the_separator() {
+        let args = ssh_args_with(&host(), None, &["-o".into(), "StrictHostKeyChecking=yes".into()]);
+        assert_eq!(args, ["-p", "22", "-o", "StrictHostKeyChecking=yes", "--", "203.0.113.7"]);
     }
 
     #[test]

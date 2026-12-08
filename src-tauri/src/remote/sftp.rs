@@ -5,6 +5,7 @@
 //! password, and asks the caller for whatever secret is missing instead of failing.
 
 use super::hosts::{AuthMethod, SshHost};
+use super::host_key::{display_type, tilde, RecordView};
 use super::known_hosts::{self, HostKeyStatus};
 use super::ssh_args::{display_target, expand_home};
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
@@ -34,6 +35,8 @@ pub struct ConnectRequest {
     pub passphrase: Option<String>,
     /// The SHA256 fingerprint the user accepted for an unknown host.
     pub trust_fingerprint: Option<String>,
+    /// The new fingerprint the user accepted for a host whose recorded key differs.
+    pub replace_fingerprint: Option<String>,
     /// The user's known_hosts (learned keys are written here) followed by read-only ones.
     pub known_hosts: Vec<PathBuf>,
     pub home: Option<PathBuf>,
@@ -47,6 +50,17 @@ pub struct ConnectRequest {
 pub enum Prompt {
     #[serde(rename_all = "camelCase")]
     HostKey { host: String, key_type: String, fingerprint: String },
+    /// The recorded key differs from the server's: shown with the old records and the risk.
+    #[serde(rename_all = "camelCase")]
+    HostKeyChanged {
+        host: String,
+        key_type: String,
+        fingerprint: String,
+        records: Vec<RecordView>,
+        user_file: String,
+        can_trust: bool,
+        note: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
     Password { message: Option<String> },
     #[serde(rename_all = "camelCase")]
@@ -97,7 +111,7 @@ impl super::sudo::Opener for RemoteSession {
 #[derive(Debug)]
 enum Verdict {
     Unknown { key_type: String, fingerprint: String },
-    Changed { fingerprint: String, path: PathBuf },
+    Changed { key_type: String, fingerprint: String, records: Vec<RecordView>, can_trust: bool, note: Option<String> },
     Error(String),
 }
 
@@ -106,6 +120,8 @@ struct Client {
     port: u16,
     known_hosts: Vec<PathBuf>,
     trust: Option<String>,
+    replace: Option<String>,
+    home: Option<String>,
     verdict: Arc<Mutex<Option<Verdict>>>,
 }
 
@@ -114,7 +130,7 @@ impl Client {
         let fingerprint = known_hosts::fingerprint(key);
         match known_hosts::status(&self.known_hosts, &self.host, self.port, key).map_err(Verdict::Error)? {
             HostKeyStatus::Trusted => Ok(true),
-            HostKeyStatus::Changed { path, .. } => Err(Verdict::Changed { fingerprint, path }),
+            HostKeyStatus::Changed { .. } => self.changed(key, fingerprint),
             HostKeyStatus::Unknown if self.trust.as_deref() == Some(fingerprint.as_str()) => {
                 let file = self.known_hosts.first().ok_or_else(|| Verdict::Error("找不到 known_hosts 文件位置".into()))?;
                 known_hosts::learn(file, &self.host, self.port, key).map_err(Verdict::Error)?;
@@ -122,6 +138,41 @@ impl Client {
             }
             HostKeyStatus::Unknown => Err(Verdict::Unknown { key_type: known_hosts::key_type(key), fingerprint }),
         }
+    }
+}
+
+impl Client {
+    /// A different key is on record: replaced when the user confirmed this fingerprint and every
+    /// conflicting record is in their own known_hosts; otherwise shown to the user.
+    fn changed(&self, key: &PublicKey, fingerprint: String) -> Result<bool, Verdict> {
+        let key_type = known_hosts::key_type(key);
+        let records = known_hosts::records(&self.known_hosts, &self.host, self.port).map_err(Verdict::Error)?;
+        let user_file = self.known_hosts.first().cloned();
+        let old: Vec<&known_hosts::Recorded> = records.iter().filter(|record| record.fingerprint != fingerprint).collect();
+        let blocked = old.iter().find(|record| record.key_type == key_type && Some(&record.path) != user_file.as_ref());
+        let home = self.home.as_deref();
+        let note = match (&user_file, blocked) {
+            (None, _) => Some("找不到可写的 known_hosts 文件".to_string()),
+            (Some(user), Some(record)) => Some(format!(
+                "旧记录在 {} 第 {} 行，Bento 只修改 {}，不会改动这个文件。请自行删除该行（系统文件需要管理员权限）后再重新连接",
+                tilde(&record.path, home), record.line, tilde(user, home))),
+            _ => None,
+        };
+        if note.is_none() && self.replace.as_deref() == Some(fingerprint.as_str()) {
+            let file = user_file.as_deref().ok_or_else(|| Verdict::Error("找不到 known_hosts 文件位置".into()))?;
+            known_hosts::replace(file, &self.host, self.port, key).map_err(Verdict::Error)?;
+            return Ok(true);
+        }
+        Err(Verdict::Changed {
+            key_type: display_type(&key_type),
+            fingerprint,
+            records: old.iter().map(|record| RecordView {
+                file: tilde(&record.path, home), line: record.line, key_type: display_type(&record.key_type),
+                fingerprint: record.fingerprint.clone(), editable: Some(&record.path) == user_file.as_ref(),
+            }).collect(),
+            can_trust: note.is_none(),
+            note,
+        })
     }
 }
 
@@ -349,6 +400,8 @@ pub async fn connect(request: ConnectRequest) -> Result<Outcome, String> {
         port: host.port,
         known_hosts: request.known_hosts.clone(),
         trust: request.trust_fingerprint.clone(),
+        replace: request.replace_fingerprint.clone(),
+        home: request.home.as_ref().map(|home| home.to_string_lossy().into_owned()),
         verdict: verdict.clone(),
     };
     let config = Arc::new(client::Config {
@@ -366,9 +419,15 @@ pub async fn connect(request: ConnectRequest) -> Result<Outcome, String> {
             return match verdict {
                 Some(Verdict::Unknown { key_type, fingerprint }) =>
                     Ok(Outcome::Prompt(Prompt::HostKey { host: target, key_type, fingerprint })),
-                Some(Verdict::Changed { fingerprint, path }) => Err(format!(
-                    "{target} 的主机指纹与 {} 中的记录不一致，已拒绝连接。服务器可能重装过，也可能有人在冒充它。确认无误后，请先从该文件删除旧记录（ssh-keygen -R {}）。当前指纹：{fingerprint}",
-                    path.display(), host.address)),
+                Some(Verdict::Changed { key_type, fingerprint, records, can_trust, note }) => Ok(Outcome::Prompt(Prompt::HostKeyChanged {
+                    host: target,
+                    key_type,
+                    fingerprint,
+                    records,
+                    user_file: request.known_hosts.first().map(|file| tilde(file, request.home.as_ref().and_then(|home| home.to_str()))).unwrap_or_default(),
+                    can_trust,
+                    note,
+                })),
                 Some(Verdict::Error(message)) => Err(message),
                 None => Err(connect_message(&error, &target)),
             };
@@ -787,6 +846,60 @@ mod tests {
         assert_eq!(passphrase["keyPath"], "~/.ssh/id");
     }
 
+    /// A changed host key against a real sshd (same `BENTO_SFTP_TEST` as below): shown with the
+    /// old record, replaced only with the confirmed fingerprint, blocked by a read-only file.
+    #[test]
+    fn live_changed_host_key() {
+        let Ok(spec) = std::env::var("BENTO_SFTP_TEST") else { return };
+        let parts: Vec<&str> = spec.splitn(5, ':').collect();
+        let [address, port, user, key, dir] = parts[..] else { panic!("bad BENTO_SFTP_TEST") };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let known = PathBuf::from(dir).join("known_hosts_changed");
+            let global = PathBuf::from(dir).join("known_hosts_global");
+            let _ = std::fs::remove_file(known.with_file_name("known_hosts_changed.old"));
+            let name = super::super::host_key::host_port(address, port.parse().unwrap());
+            let old = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHM3CIpc3X3wVUY8EJeFXDrYbvgCwwhxardbrn6rgvJD";
+            std::fs::write(&known, format!("other.example.com {old}\n{name} {old}\n")).unwrap();
+            std::fs::write(&global, "").unwrap();
+            let host = SshHost {
+                id: "t".into(), name: "t".into(), address: address.into(), port: port.parse().unwrap(), username: user.into(),
+                auth: AuthMethod::Key, key_path: Some(key.into()), config_alias: None, group: None,
+            };
+            let request = |replace: Option<String>| ConnectRequest {
+                host: host.clone(), password: None, passphrase: None, trust_fingerprint: None, replace_fingerprint: replace,
+                known_hosts: vec![known.clone(), global.clone()], home: None, local_user: user.into(), use_agent: false,
+            };
+            let Outcome::Prompt(Prompt::HostKeyChanged { fingerprint, records, can_trust, key_type, .. }) = connect(request(None)).await.unwrap()
+                else { panic!("expected a changed host key prompt") };
+            assert!(can_trust);
+            assert_eq!(key_type, "ED25519");
+            assert_eq!((records.len(), records[0].line, records[0].editable), (1, 2, true));
+            assert_ne!(records[0].fingerprint, fingerprint);
+            // The trusted-new-host answer never replaces a changed key, nor does a wrong fingerprint.
+            assert!(matches!(connect(ConnectRequest { trust_fingerprint: Some(fingerprint.clone()), ..request(None) }).await.unwrap(), Outcome::Prompt(Prompt::HostKeyChanged { .. })));
+            assert!(matches!(connect(request(Some("SHA256:wrong".into()))).await.unwrap(), Outcome::Prompt(Prompt::HostKeyChanged { .. })));
+            assert!(std::fs::read_to_string(&known).unwrap().contains(&format!("{name} {old}")), "nothing changed yet");
+            let Outcome::Connected(session) = connect(request(Some(fingerprint.clone()))).await.unwrap() else { panic!("not connected") };
+            session.close().await;
+            let text = std::fs::read_to_string(&known).unwrap();
+            assert!(text.starts_with("other.example.com"), "other hosts stay");
+            assert!(!text.contains(&format!("{name} {old}")));
+            assert!(known.with_file_name("known_hosts_changed.old").exists(), "ssh-keygen -R backup");
+            let Outcome::Connected(session) = connect(request(None)).await.unwrap() else { panic!("replaced key must connect") };
+            session.close().await;
+            // A conflicting record in a file Bento does not change: explained, never replaced.
+            std::fs::write(&known, "").unwrap();
+            std::fs::write(&global, format!("{name} {old}\n")).unwrap();
+            let Outcome::Prompt(Prompt::HostKeyChanged { can_trust, note, records, .. }) = connect(request(Some(fingerprint.clone()))).await.unwrap()
+                else { panic!("expected a changed host key prompt") };
+            assert!(!can_trust && !records[0].editable);
+            assert!(note.unwrap().contains("known_hosts_global"));
+            for file in [&known, &global] { let _ = std::fs::remove_file(file); }
+            let _ = std::fs::remove_file(known.with_file_name("known_hosts_changed.old"));
+        });
+    }
+
     /// End-to-end check against a real sshd. Runs only when `BENTO_SFTP_TEST` is set to
     /// `host:port:user:private_key:work_dir`, e.g. a throwaway user-level sshd on 127.0.0.1.
     /// `work_dir` must be writable both locally (known_hosts) and on the server (test files).
@@ -804,7 +917,7 @@ mod tests {
                 auth: AuthMethod::Key, key_path: Some(key.into()), config_alias: None, group: None,
             };
             let request = |trust: Option<String>| ConnectRequest {
-                host: host.clone(), password: None, passphrase: None, trust_fingerprint: trust,
+                host: host.clone(), password: None, passphrase: None, trust_fingerprint: trust, replace_fingerprint: None,
                 known_hosts: vec![known.clone()], home: None, local_user: user.into(), use_agent: false,
             };
             // Unknown host: asks, then remembers once trusted.
@@ -892,10 +1005,9 @@ mod tests {
             let closed = ConnectRequest { host: SshHost { port: 1, ..host.clone() }, ..request(None) };
             match connect(closed).await { Err(error) => assert!(error.contains("连接被拒绝"), "{error}"), Ok(_) => panic!() }
 
-            // A changed key for the same host is refused.
+            // A changed key for the same host is not accepted; the user is shown both keys.
             std::fs::write(&known, format!("[{address}]:{port} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHM3CIpc3X3wVUY8EJeFXDrYbvgCwwhxardbrn6rgvJD\n")).unwrap();
-            let error = match connect(request(None)).await { Err(error) => error, Ok(_) => panic!("changed key accepted") };
-            assert!(error.contains("不一致"), "{error}");
+            assert!(matches!(connect(request(None)).await, Ok(Outcome::Prompt(Prompt::HostKeyChanged { .. }))), "changed key accepted");
         });
     }
 }

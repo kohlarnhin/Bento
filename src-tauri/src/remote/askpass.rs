@@ -10,8 +10,12 @@
 //! private Unix socket ([`channel`]), and Bento answers from its in-memory vault. So the only
 //! program that reads the keychain is Bento's main process, once per run, which is what macOS's
 //! 「始终允许」 applies to, and a terminal never causes a prompt of its own. Everything else, and a second attempt after a wrong saved password, is
-//! asked on the terminal itself (/dev/tty), so host-key confirmations and retries behave as
-//! they did without the helper.
+//! asked on the terminal itself (/dev/tty), so retries behave as they did without the helper.
+//!
+//! A host key question ("Are you sure you want to continue connecting?") is never answered here:
+//! the helper prints it on the terminal and declines, ssh fails with "Host key verification
+//! failed", and Bento shows the fingerprint above the terminal to be checked and trusted there
+//! (see host_key.rs).
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +35,8 @@ pub enum Question {
     Passphrase,
     /// ssh only wants a yes/no (`SSH_ASKPASS_PROMPT=confirm`).
     Confirm,
+    /// Whether to trust a host key: never answered by the helper.
+    HostKey,
     /// A notice to show, no answer expected (`SSH_ASKPASS_PROMPT=none`).
     Notice,
     /// Anything else: ask on the terminal, echoing what is typed when it is not a secret.
@@ -39,6 +45,9 @@ pub enum Question {
 
 /// Decides what kind of question ssh is asking.
 pub fn classify(prompt: &str, mode: Option<&str>, address: &str, key: Option<&str>) -> Question {
+    if is_host_key_question(prompt) {
+        return Question::HostKey;
+    }
     match mode {
         Some("none") => return Question::Notice,
         Some("confirm") => return Question::Confirm,
@@ -67,6 +76,18 @@ pub fn classify(prompt: &str, mode: Option<&str>, address: &str, key: Option<&st
     let echo = lower.contains("yes/no") || lower.contains("(yes") || lower.contains("fingerprint])");
     Question::Ask { echo }
 }
+
+/// ssh's questions about trusting a host key (new, changed or updated keys).
+pub fn is_host_key_question(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    lower.contains("authenticity of host")
+        || lower.contains("continue connecting")
+        || lower.contains("key fingerprint is")
+        || (lower.contains("host key") && (lower.contains("yes/no") || lower.contains("accept")))
+}
+
+/// Shown under a declined host key question.
+pub const HOST_KEY_NOTICE: &str = "Bento：主机指纹请在终端上方的提示条中核对，这里不会自动回答。";
 
 /// The environment that makes a terminal's ssh use the helper, when the host may have a saved
 /// secret: `channel` is Bento's socket and this terminal's token. `key` is the expanded key path
@@ -359,6 +380,12 @@ pub fn run(lookup: impl Fn(&str, Question) -> Option<String>) -> Option<i32> {
     let mode = std::env::var("SSH_ASKPASS_PROMPT").ok();
     let question = classify(&prompt, mode.as_deref(), &address, key.as_deref());
     let code = match question {
+        Question::HostKey => {
+            // Printed so the fingerprint is in the terminal's output, then declined.
+            tty::say(prompt.trim_end());
+            tty::say(HOST_KEY_NOTICE);
+            1
+        }
         Question::Notice => {
             tty::say(prompt.trim_end());
             0
@@ -397,7 +424,12 @@ mod tests {
             "a jump host never gets this host's password");
         assert_eq!(classify("Enter passphrase for key '/Users/me/.ssh/bento-termius/deploy': ", None, "h", key), Question::Passphrase);
         assert_eq!(classify("Enter passphrase for key '/Users/me/.ssh/id_rsa': ", None, "h", key), Question::Ask { echo: false });
-        assert_eq!(classify("Are you sure you want to continue connecting (yes/no/[fingerprint])? ", None, "h", None), Question::Ask { echo: true });
+        assert_eq!(classify("Are you sure you want to continue connecting (yes/no/[fingerprint])? ", None, "h", None), Question::HostKey);
+        let full = "The authenticity of host '[127.0.0.1]:2222 ([127.0.0.1]:2222)' can't be established.\nED25519 key fingerprint is SHA256:Ro.\n\
+This key is not known by any other names\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";
+        assert_eq!(classify(full, None, "127.0.0.1", None), Question::HostKey, "a host key question is never answered, even if it ends like a password prompt");
+        assert_eq!(classify(full, Some("confirm"), "127.0.0.1", None), Question::HostKey);
+        assert_eq!(kind(&Question::HostKey), None, "never asks Bento for a secret");
         assert_eq!(classify("Verification code: ", None, "h", None), Question::Ask { echo: false });
         assert_eq!(classify("Allow use of key?", Some("confirm"), "h", None), Question::Confirm);
         assert_eq!(classify("Confirm user presence", Some("none"), "h", None), Question::Notice);

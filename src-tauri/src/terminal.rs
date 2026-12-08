@@ -621,7 +621,9 @@ impl TerminalManager {
             .master
             .take_writer()
             .map_err(|err| format!("写入终端失败：{err}"))?;
-        let remote = crate::remote::terminal_launch(project_id).transpose()?;
+        // A host key the user just trusted is checked on this start (see remote/host_key.rs).
+        let trust = crate::remote::take_trust(project_id);
+        let remote = crate::remote::terminal_launch(project_id, trust.get()).transpose()?;
         let keep_on_exit = remote.is_some();
         let command = match remote {
             Some((_, mut command)) => {
@@ -877,7 +879,27 @@ impl TerminalManager {
             session.terminate();
             return Err(format!("启动终端输出线程失败：{err}"));
         }
+        let state = session.state.clone();
+        let killer = session.killer.clone();
+        trust.start(session.session_id.clone(), move || lock(&state.0).alive, move || { let _ = lock(&killer).kill(); });
         Ok(session)
+    }
+
+    /// The output and exit code of a terminal whose program has ended (None while it runs).
+    pub fn ended_output(&self, project_id: &str, slot: u8, session_id: &str) -> Option<(String, Option<u32>)> {
+        let session = lock(&self.sessions).get(&TerminalKey::new(project_id, slot))?.clone();
+        if session.session_id != session_id {
+            return None;
+        }
+        let exit_code = {
+            let state = lock(&session.state.0);
+            if state.alive {
+                return None;
+            }
+            state.exit_code
+        };
+        let output = lock(&session.scrollback).snapshot().data;
+        Some((output, exit_code))
     }
 
     pub fn list(&self) -> Vec<TerminalSessionInfo> {
@@ -1091,7 +1113,7 @@ pub(crate) fn configure_environment(command: &mut CommandBuilder) {
 /// Where a terminal opens and which environment it gets: a project's directory and variables, or
 /// the home directory for a remote host (whose terminal runs ssh, see `spawn`).
 fn launch_context(project_id: &str) -> Result<(PathBuf, Vec<crate::projects::EnvVar>), String> {
-    if let Some(launch) = crate::remote::terminal_launch(project_id) {
+    if let Some(launch) = crate::remote::terminal_launch(project_id, None) {
         return launch.map(|(cwd, _)| (cwd, Vec::new()));
     }
     let project = project_config(project_id)?;

@@ -346,8 +346,24 @@ export interface TermiusScan {
   keys: number;
   skipped: string[];
 }
+/** A known_hosts record of a host whose key changed (`editable`: in the file Bento may change). */
+export interface HostKeyRecord { file: string; line: number; keyType: string; fingerprint: string; editable: boolean }
+/** A host key problem of an SSH terminal, shown above it after the connection failed. */
+export interface HostKeyIssue {
+  kind: 'changed' | 'unknown' | 'mismatch';
+  host: string;
+  keyType: string | null;
+  fingerprint: string | null;
+  /** For a mismatch: the fingerprint the user had confirmed. */
+  expected: string | null;
+  records: HostKeyRecord[];
+  userFile: string;
+  canTrust: boolean;
+  note: string | null;
+}
 export type SftpPrompt =
   | { kind: 'hostKey'; host: string; keyType: string; fingerprint: string }
+  | { kind: 'hostKeyChanged'; host: string; keyType: string; fingerprint: string; records: HostKeyRecord[]; userFile: string; canTrust: boolean; note: string | null }
   | { kind: 'password'; message: string | null }
   | { kind: 'passphrase'; keyPath: string; message: string | null };
 export interface SftpConnectResponse { home: string | null; prompt: SftpPrompt | null }

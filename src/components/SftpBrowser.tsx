@@ -14,6 +14,7 @@ import {
   sudoWriteTitle, transferPercent, uploadConflicts, validateEntryName, validateTypedPath, visibleEntries,
 } from '../lib/remoteHosts';
 import { setFilesConnected } from '../lib/remoteSessions';
+import { HostKeyChangedDialog } from './HostKeyNotice';
 import { canEdit, entryAction } from '../lib/remoteEditor';
 import { cn } from '../lib/utils';
 import Button from './ui/button';
@@ -67,7 +68,7 @@ const preventImeSubmit = (event: React.KeyboardEvent) => {
 };
 
 function PromptDialog({ host, prompt, onSubmit, onCancel }: {
-  host: SshHost; prompt: SftpPrompt; onSubmit: (value: string) => void; onCancel: () => void;
+  host: SshHost; prompt: Exclude<SftpPrompt, { kind: 'hostKeyChanged' }>; onSubmit: (value: string) => void; onCancel: () => void;
 }) {
   const [value, setValue] = useState('');
   const secret = prompt.kind !== 'hostKey';
@@ -333,14 +334,14 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     }
   }, [hostId, fail]);
 
-  const connect = useCallback(async (answer?: { password?: string; passphrase?: string; trustFingerprint?: string }) => {
+  const connect = useCallback(async (answer?: { password?: string; passphrase?: string; trustFingerprint?: string; replaceFingerprint?: string }) => {
     // A new connection starts outside sudo mode.
     setSudo(false);
     setPhase('connecting');
     setPrompt(null);
     setMessage('');
     try {
-      const result = await invoke<SftpConnectResponse>('sftp_connect', { hostId, password: null, passphrase: null, trustFingerprint: null, ...answer });
+      const result = await invoke<SftpConnectResponse>('sftp_connect', { hostId, password: null, passphrase: null, trustFingerprint: null, replaceFingerprint: null, ...answer });
       if (!mounted.current) return;
       if (result.prompt) {
         setPrompt(result.prompt);
@@ -684,7 +685,10 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
       { label: '复制路径', icon: <Link2 />, onSelect: () => { void navigator.clipboard.writeText(menu.entry.path).then(() => toast.success('已复制路径'), () => toast.error('复制失败')); } },
       { label: '删除…', icon: <Trash2 />, destructive: true, separatorBefore: true, onSelect: () => setEdit({ kind: 'delete', entry: menu.entry }) },
     ]} />}</MotionPresence>
-    <MotionPresence>{prompt && <PromptDialog host={host} prompt={prompt} onCancel={() => { setPrompt(null); setPhase('error'); setMessage('已取消连接'); }}
+    <MotionPresence>{prompt?.kind === 'hostKeyChanged' && <HostKeyChangedDialog prompt={prompt}
+      onCancel={() => { setPrompt(null); setPhase('error'); setMessage('主机指纹与记录不一致，已取消连接'); }}
+      onTrust={() => { void connect({ replaceFingerprint: prompt.fingerprint }); }} />}</MotionPresence>
+    <MotionPresence>{prompt && prompt.kind !== 'hostKeyChanged' && <PromptDialog host={host} prompt={prompt} onCancel={() => { setPrompt(null); setPhase('error'); setMessage('已取消连接'); }}
       onSubmit={value => {
         if (prompt.kind === 'hostKey') void connect({ trustFingerprint: value });
         else if (prompt.kind === 'password') void connect({ password: value });

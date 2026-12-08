@@ -758,7 +758,7 @@ mod tests {
                 auth: AuthMethod::Key, key_path: Some(key.into()), config_alias: None, group: None,
             };
             let request = |trust: Option<String>| ConnectRequest {
-                host: host.clone(), password: None, passphrase: None, trust_fingerprint: trust,
+                host: host.clone(), password: None, passphrase: None, trust_fingerprint: trust, replace_fingerprint: None,
                 known_hosts: vec![known.clone()], home: None, local_user: user.into(), use_agent: false,
             };
             let Outcome::Prompt(Prompt::HostKey { fingerprint, .. }) = connect(request(None)).await.unwrap() else { panic!("expected host key prompt") };

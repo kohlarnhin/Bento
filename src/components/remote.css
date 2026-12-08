@@ -367,3 +367,90 @@ button.remote-file-tab { padding-right: 10px; }
   .sftp-row > :nth-child(4) { display: none; }
   .sftp-hidden-toggle > span { display: none; }
 }
+
+/* Host key problems: a banner above the terminal, and the same facts in dialogs. */
+.host-key-banner {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  z-index: 30;
+  display: flex;
+  width: min(640px, calc(100% - 32px));
+  max-height: calc(100% - 28px);
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  padding: 14px 16px 12px;
+  transform: translateX(-50%);
+  border: 1px solid rgb(255 255 255 / .12);
+  border-radius: 14px;
+  background: rgb(40 40 44);
+  box-shadow: 0 14px 40px rgb(0 0 0 / .42);
+  color: #f5f5f7;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.host-key-banner header { display: flex; align-items: flex-start; gap: 10px; }
+.host-key-banner header > svg { width: 20px; height: 20px; flex: none; margin-top: 1px; color: #ff6961; }
+.host-key-banner[data-host-key-banner="unknown"] header > svg { color: #ffb340; }
+.host-key-banner h2 { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; }
+.host-key-host { margin: 1px 0 0; color: #a1a1a6; font-size: 11.5px; word-break: break-all; }
+.host-key-text { margin: 0; color: #d1d1d6; }
+.host-key-note { margin: 0; padding: 7px 10px; border-radius: 8px; background: rgb(255 179 64 / .12); color: #ffd28a; font-size: 12px; }
+.host-key-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 2px; }
+.host-key-actions .bg-primary { background: #f5f5f7; color: #1d1d1f; }
+.host-key-actions .bg-primary:hover { background: #fff; }
+
+.host-key-facts {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--button-fill);
+  font-size: 12px;
+}
+.host-key-banner .host-key-facts { background: rgb(255 255 255 / .06); }
+.host-key-facts dt { color: var(--h1-label); white-space: nowrap; }
+.host-key-banner .host-key-facts dt { color: #a1a1a6; }
+.host-key-facts dd { display: flex; min-width: 0; flex-direction: column; margin: 0; }
+.host-key-fingerprint { font-family: var(--font-mono); font-size: 11.5px; user-select: text; -webkit-user-select: text; word-break: break-all; }
+.host-key-meta { color: var(--h1-label); font-size: 11px; word-break: break-all; }
+.host-key-banner .host-key-meta { color: #a1a1a6; }
+.host-key-records { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.host-key-records li { display: flex; min-width: 0; flex-direction: column; }
+
+.host-key-verify p { margin: 0 0 5px; color: inherit; }
+.host-key-banner .host-key-verify p { color: #d1d1d6; }
+.host-key-command {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px 5px 10px;
+  border-radius: 8px;
+  background: var(--button-fill);
+}
+.host-key-banner .host-key-command { background: rgb(255 255 255 / .06); }
+.host-key-command code { flex: 1; min-width: 0; overflow-x: auto; font-family: var(--font-mono); font-size: 11.5px; white-space: nowrap; user-select: text; -webkit-user-select: text; }
+.host-key-command button {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--h1-label);
+  cursor: pointer;
+}
+.host-key-command button:hover { background: var(--button-hover); color: inherit; }
+.host-key-banner .host-key-command button:hover { background: rgb(255 255 255 / .1); }
+.host-key-command svg { width: 13px; height: 13px; }
+
+.host-key-dialog, .host-key-confirm { display: flex; flex-direction: column; gap: 12px; font-size: 12.5px; line-height: 1.55; }
+.host-key-confirm p { margin: 0; color: var(--h1-label); }
+.host-key-dialog .host-key-note { background: rgb(255 159 10 / .12); color: inherit; }
+.host-key-dialog-icon { width: 18px; height: 18px; color: #ff3b30; }

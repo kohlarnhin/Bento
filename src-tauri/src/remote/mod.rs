@@ -2,6 +2,7 @@
 
 pub mod askpass;
 pub mod edit;
+pub mod host_key;
 pub mod hosts;
 pub mod keychain;
 pub mod known_hosts;
@@ -53,26 +54,202 @@ pub fn host(id: &str) -> Result<SshHost, String> {
     hosts::get(&crate::open_project_db()?, id)
 }
 
-/// The directory and the program for a remote host's terminal.
-pub fn terminal_launch(project_id: &str) -> Option<Result<(PathBuf, portable_pty::CommandBuilder), String>> {
+/// The directory and the program for a remote host's terminal. `trust` is a pending "trust the
+/// new host key and reconnect" for this start (see host_key.rs).
+pub fn terminal_launch(project_id: &str, trust: Option<&host_key::Trust>) -> Option<Result<(PathBuf, portable_pty::CommandBuilder), String>> {
     let id = project_id.strip_prefix(TERMINAL_PREFIX)?;
     Some(host(id).map(|host| {
         let cwd = home().filter(|path| path.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
         let home = home_text();
         let mut command = portable_pty::CommandBuilder::new(ssh_args::SSH_PROGRAM);
-        command.args(ssh_args::ssh_args(&host, home.as_deref()));
+        let extra = trust.map(host_key::Trust::ssh_options).unwrap_or_default();
+        command.args(ssh_args::ssh_args_with(&host, home.as_deref(), &extra));
+        for (name, value) in trust.map(host_key::Trust::environment).unwrap_or_default() {
+            command.env(name, value);
+        }
         // A password saved in the keychain (from a Termius import) is handed to ssh by the
         // askpass helper; see askpass.rs.
         let key = (host.auth == AuthMethod::Key).then(|| host.key_path.as_deref().map(|key| ssh_args::expand_home(key, home.as_deref()))).flatten();
         // Deciding needs no secret data (no keychain prompt); the secret itself is fetched only
         // if ssh actually asks for it.
-        let channel = vault::may_have(&host.id).then(|| vault::askpass_channel(&host.id)).flatten();
+        let askpass = trust.is_none_or(host_key::Trust::allows_askpass);
+        let channel = (askpass && vault::may_have(&host.id)).then(|| vault::askpass_channel(&host.id)).flatten();
         let channel = channel.as_ref().map(|(socket, token)| (socket.as_path(), token.clone()));
         for (name, value) in askpass::environment(&host.id, &host.address, key.as_deref(), channel) {
             command.env(name, value);
         }
         (cwd, command)
     }))
+}
+
+/// Host key trusts waiting for their reconnect (by host id), and how finished ones went (by
+/// terminal session id) until the banner reads them.
+mod trusts {
+    use super::host_key::{Outcome, Trust};
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    pub static PENDING: LazyLock<Mutex<HashMap<String, Trust>>> = LazyLock::new(Default::default);
+    pub struct Finished {
+        pub outcome: Outcome,
+        pub host: String,
+        pub user_file: String,
+    }
+    pub static FINISHED: LazyLock<Mutex<HashMap<String, Finished>>> = LazyLock::new(Default::default);
+    /// Sessions whose trusted reconnect is still being followed.
+    pub static WATCHING: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+}
+
+/// Pending trusts expire if the reconnect never comes.
+const TRUST_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn known_hosts_command() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| host_key::supports_known_hosts_command(&host_key::ssh_version(ssh_args::SSH_PROGRAM)))
+}
+
+fn trust_scratch() -> PathBuf {
+    // SAFETY: getuid has no preconditions.
+    std::env::temp_dir().join(format!("bento-hostkey-{}", unsafe { libc::getuid() }))
+}
+
+/// A trust taken for one terminal start. Started with the terminal; if the start fails it is
+/// dropped and an accept-new trust puts the records it removed back.
+pub struct PendingTrust(Option<host_key::Trust>);
+
+impl PendingTrust {
+    pub fn get(&self) -> Option<&host_key::Trust> {
+        self.0.as_ref()
+    }
+
+    /// Follows the reconnect in the background; `alive` says whether ssh still runs, `kill`
+    /// ends it when the key is wrong.
+    pub fn start(mut self, session_id: String, alive: impl Fn() -> bool + Send + 'static, kill: impl Fn() + Send + 'static) {
+        let Some(trust) = self.0.take() else { return };
+        lock(&trusts::WATCHING).insert(session_id.clone());
+        let watched = session_id.clone();
+        let spawned = std::thread::Builder::new().name("host-key-trust".into()).spawn(move || {
+            let outcome = host_key::watch(&trust, alive, kill);
+            if matches!(outcome, host_key::Outcome::Mismatch { .. } | host_key::Outcome::Failed(_)) {
+                let user_file = host_key::tilde(&trust.user_file, home_text().as_deref());
+                lock(&trusts::FINISHED).insert(session_id.clone(), trusts::Finished { outcome, host: trust.primary.clone(), user_file });
+            }
+            lock(&trusts::WATCHING).remove(&session_id);
+        });
+        if let Err(err) = spawned {
+            lock(&trusts::WATCHING).remove(&watched);
+            eprintln!("[host-key] {err}");
+        }
+    }
+}
+
+impl Drop for PendingTrust {
+    fn drop(&mut self) {
+        if let Some(trust) = self.0.take() {
+            host_key::restore(&trust);
+        }
+    }
+}
+
+/// The trust waiting for this terminal's host, if any.
+pub fn take_trust(project_id: &str) -> PendingTrust {
+    let Some(id) = project_id.strip_prefix(TERMINAL_PREFIX) else { return PendingTrust(None) };
+    let trust = lock(&trusts::PENDING).remove(id);
+    match trust {
+        Some(trust) if trust.created.elapsed() > TRUST_TTL => {
+            host_key::restore(&trust);
+            PendingTrust(None)
+        }
+        trust => PendingTrust(trust),
+    }
+}
+
+fn drop_trust(host_id: &str) {
+    if let Some(trust) = lock(&trusts::PENDING).remove(host_id) {
+        host_key::restore(&trust);
+    }
+}
+
+/// The ssh arguments, `ssh -G` view and addresses of a host.
+fn resolve_host(host_id: &str) -> Result<(Vec<String>, host_key::Resolved, Vec<std::net::IpAddr>), String> {
+    let host = host(host_id)?;
+    let home = home_text();
+    let args = ssh_args::ssh_args(&host, home.as_deref());
+    let resolved = host_key::resolve(ssh_args::SSH_PROGRAM, &args, home.as_deref())?;
+    let ips = resolved.addresses();
+    Ok((args, resolved, ips))
+}
+
+/// After a host's terminal ended: the host key problem to show above it, if that is why.
+#[tauri::command]
+pub async fn remote_terminal_host_key(
+    terminals: State<'_, crate::terminal::TerminalManager>, host_id: String, slot: u8, session_id: String,
+) -> Result<Option<host_key::Issue>, String> {
+    let terminals = terminals.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // A trusted reconnect that just ended: let its watcher settle first (it notices the end
+        // within a poll), so a wrong key is reported as such and not as an ordinary change.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while lock(&trusts::WATCHING).contains(&session_id) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Some(finished) = lock(&trusts::FINISHED).remove(&session_id) {
+            return Ok(Some(match finished.outcome {
+                host_key::Outcome::Mismatch { expected, actual, key_type } =>
+                    host_key::mismatch_issue(&finished.host, &expected, &actual, key_type, &finished.user_file),
+                host_key::Outcome::Failed(message) => host_key::Issue {
+                    note: Some(message),
+                    fingerprint: None,
+                    expected: None,
+                    ..host_key::mismatch_issue(&finished.host, "", "", None, &finished.user_file)
+                },
+                _ => return Ok(None),
+            }));
+        }
+        let terminal_id = format!("{TERMINAL_PREFIX}{host_id}");
+        // The last lines may still be on their way from the terminal's reader when the exit is
+        // reported, so look a few times.
+        let mut detected = None;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            let Some((output, exit_code)) = terminals.ended_output(&terminal_id, slot, &session_id) else { return Ok(None) };
+            // ssh exits with 255 when it gives up on the connection.
+            if exit_code != Some(255) {
+                return Ok(None);
+            }
+            detected = host_key::parse_output(&output);
+            if detected.is_some() {
+                break;
+            }
+        }
+        let Some(detected) = detected else { return Ok(None) };
+        let (args, resolved, ips) = resolve_host(&host_id)?;
+        let home = home_text();
+        Ok(host_key::inspect(&detected, &resolved, &ips, home.as_deref(), || {
+            host_key::probe(ssh_args::SSH_PROGRAM, &args, known_hosts_command())
+        }))
+    }).await.map_err(|err| format!("检查主机指纹失败：{err}"))?
+}
+
+/// The user confirmed `fingerprint`: the next terminal of this host reconnects trusting exactly
+/// that key, and only then are the old records replaced (see host_key.rs).
+#[tauri::command]
+pub async fn remote_terminal_trust_host_key(host_id: String, fingerprint: String, key_type: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        drop_trust(&host_id);
+        let (_, resolved, ips) = resolve_host(&host_id)?;
+        let trust = host_key::prepare(&fingerprint, key_type.as_deref(), &resolved, &ips, known_hosts_command(), &trust_scratch())?;
+        lock(&trusts::PENDING).insert(host_id, trust);
+        Ok(())
+    }).await.map_err(|err| format!("信任主机指纹失败：{err}"))?
+}
+
+/// The reconnect did not start after all.
+#[tauri::command]
+pub async fn remote_terminal_trust_cancel(host_id: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || drop_trust(&host_id)).await;
 }
 
 /// The run's keychain vault (see keychain.rs) and the askpass socket that serves it.
@@ -272,6 +449,7 @@ pub async fn remote_host_delete(state: State<'_, RemoteState>, terminals: State<
         let id = id.clone();
         move || {
             terminals.close(&terminal_id);
+            drop_trust(&id);
             hosts::delete(&crate::open_project_db()?, &id)?;
             if let Err(err) = vault::forget_host(&id) {
                 eprintln!("[remote] {err}");
@@ -558,7 +736,7 @@ pub struct ConnectResponse {
 #[tauri::command]
 pub async fn sftp_connect(
     state: State<'_, RemoteState>, host_id: String, password: Option<String>, passphrase: Option<String>,
-    trust_fingerprint: Option<String>,
+    trust_fingerprint: Option<String>, replace_fingerprint: Option<String>,
 ) -> Result<ConnectResponse, String> {
     let gate = lock(&state.connecting).entry(host_id.clone()).or_default().clone();
     let _gate = gate.lock().await;
@@ -588,6 +766,7 @@ pub async fn sftp_connect(
         password: password.or(cached.password).or(saved_password),
         passphrase: passphrase.or(cached.passphrase).or(saved_passphrase),
         trust_fingerprint,
+        replace_fingerprint,
         known_hosts,
         home,
         local_user: local_user(),
