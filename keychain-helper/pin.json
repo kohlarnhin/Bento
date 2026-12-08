@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "protocol": 1,
+  "identifier": "com.apphub.keychain-helper",
+  "sha256": "f2e6bd955f69dc11dbec8efec38f99a2caaf936503a6d92207e20bee23d7ebb6",
+  "cdhash": {
+    "arm64": "50f4e2a53b327d3cbd20fe1098d0b17e96bab2b5",
+    "x86_64": "f43523c37c407ee40cf51309c6be14c6db7341bd"
+  },
+  "certificate_sha1": "0B678E3DB041076E7D182BB2D53C387F0D6542DB",
+  "source_commit": "2f202c1e05a28580d6b5e967efefc1822c4f8948"
+}
