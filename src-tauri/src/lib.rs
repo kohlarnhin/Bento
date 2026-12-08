@@ -678,11 +678,8 @@ async fn open_config_file() -> Result<(), String> {
 /// When ssh runs Bento as its askpass helper (see remote/askpass.rs), answers and returns the
 /// exit code; `None` for a normal launch.
 pub fn askpass_main() -> Option<i32> {
-    remote::askpass::run(|host, question| match question {
-        remote::askpass::Question::Password => remote::keychain::password(host),
-        remote::askpass::Question::Passphrase => remote::keychain::passphrase(host),
-        _ => None,
-    })
+    // The helper never opens the keychain: it asks the running Bento over its private socket.
+    remote::askpass::run(|_host, question| remote::askpass::fetch_from_env(&question))
 }
 
 pub fn run() {

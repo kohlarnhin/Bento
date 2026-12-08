@@ -6,7 +6,10 @@
 //! the marker variable and calls [`run`] before anything else starts.
 //!
 //! The helper answers the host's own password prompt (or its key's passphrase prompt) once
-//! from the keychain. Everything else, and a second attempt after a wrong saved password, is
+//! with the saved secret. It never opens the keychain itself: it asks the running Bento over a
+//! private Unix socket ([`channel`]), and Bento answers from its in-memory vault. So the only
+//! program that reads the keychain is Bento's main process, once per run, which is what macOS's
+//! 「始终允许」 applies to, and a terminal never causes a prompt of its own. Everything else, and a second attempt after a wrong saved password, is
 //! asked on the terminal itself (/dev/tty), so host-key confirmations and retries behave as
 //! they did without the helper.
 
@@ -15,6 +18,10 @@ use std::path::{Path, PathBuf};
 pub const ENV_HOST: &str = "BENTO_ASKPASS_HOST";
 pub const ENV_ADDRESS: &str = "BENTO_ASKPASS_ADDRESS";
 pub const ENV_KEY: &str = "BENTO_ASKPASS_KEY";
+/// The socket of the running Bento that hands out saved secrets.
+pub const ENV_SOCKET: &str = "BENTO_ASKPASS_SOCKET";
+/// A random token naming this terminal's host; it is worth one password and one passphrase.
+pub const ENV_TOKEN: &str = "BENTO_ASKPASS_TOKEN";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Question {
@@ -61,23 +68,204 @@ pub fn classify(prompt: &str, mode: Option<&str>, address: &str, key: Option<&st
     Question::Ask { echo }
 }
 
-/// The environment that makes a terminal's ssh use the helper, when the host has a saved
-/// secret. `key` is the expanded key path for key authentication.
-pub fn environment(host_id: &str, address: &str, key: Option<&str>, has_secret: bool) -> Vec<(String, String)> {
-    if !has_secret {
-        return Vec::new();
-    }
+/// The environment that makes a terminal's ssh use the helper, when the host may have a saved
+/// secret: `channel` is Bento's socket and this terminal's token. `key` is the expanded key path
+/// for key authentication.
+pub fn environment(host_id: &str, address: &str, key: Option<&str>, channel: Option<(&Path, String)>) -> Vec<(String, String)> {
+    let Some((socket, token)) = channel else { return Vec::new() };
     let Ok(exe) = std::env::current_exe() else { return Vec::new() };
     let mut env = vec![
         ("SSH_ASKPASS".to_string(), exe.to_string_lossy().into_owned()),
         ("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()),
         (ENV_HOST.to_string(), host_id.to_string()),
         (ENV_ADDRESS.to_string(), address.to_string()),
+        (ENV_SOCKET.to_string(), socket.to_string_lossy().into_owned()),
+        (ENV_TOKEN.to_string(), token),
     ];
     if let Some(key) = key {
         env.push((ENV_KEY.to_string(), key.to_string()));
     }
     env
+}
+
+/// The kind name a question uses on the socket.
+pub fn kind(question: &Question) -> Option<&'static str> {
+    match question {
+        Question::Password => Some("password"),
+        Question::Passphrase => Some("passphrase"),
+        _ => None,
+    }
+}
+
+/// The helper side: asks the Bento named by the environment for the saved secret.
+pub fn fetch_from_env(question: &Question) -> Option<String> {
+    let socket = std::env::var_os(ENV_SOCKET)?;
+    let token = std::env::var(ENV_TOKEN).ok()?;
+    channel::fetch(Path::new(&socket), &token, kind(question)?)
+}
+
+/// A private Unix socket in the main Bento process that answers askpass helpers.
+#[cfg(unix)]
+pub mod channel {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Looks up a host's saved secret: `(host id, "password" | "passphrase")`.
+    pub type Lookup = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
+    struct Grant {
+        host: String,
+        used: Vec<String>,
+        order: u64,
+    }
+
+    const MAX_GRANTS: usize = 512;
+
+    pub struct Server {
+        path: PathBuf,
+        grants: Arc<Mutex<HashMap<String, Grant>>>,
+        counter: Mutex<u64>,
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// 32 random bytes as hex.
+    fn random_token() -> std::io::Result<String> {
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// The directory for the socket: created 0700, and refused unless it is ours and private.
+    fn private_dir(dir: &Path) -> std::io::Result<()> {
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+        let meta = std::fs::symlink_metadata(dir)?;
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(std::io::Error::other("askpass 目录不安全"));
+        }
+        Ok(())
+    }
+
+    /// True when the peer runs as this user (where the platform can tell).
+    fn same_user(stream: &UnixStream) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let (mut uid, mut gid) = (0, 0);
+            // SAFETY: valid descriptor and out pointers.
+            let ok = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0;
+            ok && uid == unsafe { libc::getuid() }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        {
+            // The socket sits in a 0700 directory, so only this user can connect anyway.
+            let _ = stream;
+            true
+        }
+    }
+
+    impl Server {
+        /// Listens on `<dir>/<pid>.sock` and answers each helper on its own thread, since a
+        /// lookup may wait for the person to answer a keychain prompt.
+        pub fn start(dir: &Path, lookup: Lookup) -> std::io::Result<Server> {
+            private_dir(dir)?;
+            let path = dir.join(format!("{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            let grants: Arc<Mutex<HashMap<String, Grant>>> = Arc::default();
+            let served = grants.clone();
+            std::thread::Builder::new().name("bento-askpass".into()).spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (grants, lookup) = (served.clone(), lookup.clone());
+                    let _ = std::thread::Builder::new().name("bento-askpass-answer".into())
+                        .spawn(move || answer(stream, &grants, &lookup));
+                }
+            })?;
+            Ok(Server { path, grants, counter: Mutex::new(0) })
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// A new token for a terminal of `host`.
+        pub fn grant(&self, host: &str) -> std::io::Result<String> {
+            let token = random_token()?;
+            let order = { let mut counter = lock(&self.counter); *counter += 1; *counter };
+            let mut grants = lock(&self.grants);
+            if grants.len() >= MAX_GRANTS {
+                if let Some(oldest) = grants.iter().min_by_key(|(_, grant)| grant.order).map(|(token, _)| token.clone()) {
+                    grants.remove(&oldest);
+                }
+            }
+            grants.insert(token.clone(), Grant { host: host.to_string(), used: Vec::new(), order });
+            Ok(token)
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn answer(stream: UnixStream, grants: &Mutex<HashMap<String, Grant>>, lookup: &Lookup) {
+        if !same_user(&stream) {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut line = String::new();
+        if BufReader::new((&stream).take(512)).read_line(&mut line).is_err() {
+            return;
+        }
+        let mut parts = line.trim_end().splitn(2, ' ');
+        let (token, kind) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        // Each token is worth one password and one passphrase answer.
+        let host = if matches!(kind, "password" | "passphrase") {
+            let mut grants = lock(grants);
+            grants.get_mut(token).filter(|grant| !grant.used.iter().any(|used| used == kind)).map(|grant| {
+                grant.used.push(kind.to_string());
+                grant.host.clone()
+            })
+        } else {
+            None
+        };
+        let secret = host.and_then(|host| lookup(&host, kind));
+        let reply = match secret {
+            Some(secret) => format!("+{secret}\n"),
+            None => "-\n".to_string(),
+        };
+        let mut stream = stream;
+        let _ = stream.write_all(reply.as_bytes());
+    }
+
+    /// The helper side: one request, one answer. Waits up to five minutes, since Bento may be
+    /// showing a keychain prompt.
+    pub fn fetch(socket: &Path, token: &str, kind: &str) -> Option<String> {
+        let mut stream = UnixStream::connect(socket).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(300))).ok()?;
+        stream.write_all(format!("{token} {kind}\n").as_bytes()).ok()?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).ok()?;
+        let secret = reply.strip_prefix('+')?;
+        Some(secret.strip_suffix('\n').unwrap_or(secret).to_string()).filter(|secret| !secret.is_empty())
+    }
+}
+
+#[cfg(not(unix))]
+pub mod channel {
+    use std::path::Path;
+    pub fn fetch(_socket: &Path, _token: &str, _kind: &str) -> Option<String> { None }
 }
 
 /// Marks that the saved secret was handed to this ssh process once; true the first time.
@@ -216,14 +404,51 @@ mod tests {
     }
 
     #[test]
-    fn environment_only_when_a_secret_exists() {
-        assert!(environment("h1", "10.0.0.1", None, false).is_empty());
-        let env = environment("h1", "10.0.0.1", Some("/k"), true);
+    fn environment_only_with_a_channel() {
+        assert!(environment("h1", "10.0.0.1", None, None).is_empty());
+        let env = environment("h1", "10.0.0.1", Some("/k"), Some((Path::new("/tmp/x.sock"), "tok".into())));
         let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
         assert_eq!(get("SSH_ASKPASS_REQUIRE"), Some("force"));
         assert_eq!(get(ENV_HOST), Some("h1"));
         assert_eq!(get(ENV_KEY), Some("/k"));
+        assert_eq!(get(ENV_SOCKET), Some("/tmp/x.sock"));
+        assert_eq!(get(ENV_TOKEN), Some("tok"));
+        assert!(env.iter().all(|(_, value)| !value.contains("secret")), "no secret ever goes in the environment");
         assert!(get("SSH_ASKPASS").is_some_and(|exe| !exe.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn channel_answers_each_token_once_per_kind() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let dir = std::env::temp_dir().join(format!("bento-askpass-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counted = lookups.clone();
+        let server = channel::Server::start(&dir, Arc::new(move |host: &str, kind: &str| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            match (host, kind) {
+                ("h1", "password") => Some("p@ss word".to_string()),
+                ("h1", "passphrase") => Some("pp".to_string()),
+                _ => None,
+            }
+        })).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let token = server.grant("h1").unwrap();
+        assert_eq!(token.len(), 64);
+        let socket = server.path().to_path_buf();
+        assert_eq!(channel::fetch(&socket, &token, "password").as_deref(), Some("p@ss word"));
+        assert_eq!(channel::fetch(&socket, &token, "password"), None, "a second attempt goes to the terminal");
+        assert_eq!(channel::fetch(&socket, &token, "passphrase").as_deref(), Some("pp"));
+        assert_eq!(channel::fetch(&socket, "forged", "password"), None);
+        assert_eq!(channel::fetch(&socket, &token, "other"), None);
+        let other = server.grant("h2").unwrap();
+        assert_eq!(channel::fetch(&socket, &other, "password"), None);
+        assert_eq!(lookups.load(Ordering::SeqCst), 3, "forged tokens and used kinds never reach the vault");
+        drop(server);
+        assert!(!socket.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  baseName, breadcrumbs, chooseExisting, emptyHostDraft, formatMode, formatModified, formatSize, hostTarget, hostToDraft,
-  importButtonLabel, importCounts, importSummary, isDisconnectedError, isPermissionError, isRemoteTerminal, isSudoExpired, sudoWriteTitle,
+  baseName, breadcrumbs, emptyHostDraft, formatMode, formatModified, formatSize, hostTarget, hostToDraft,
+  importSummary, isDisconnectedError, isPermissionError, isRemoteTerminal, isSudoExpired, sudoWriteTitle,
   validateTypedPath, joinRemote, parentPath, parsePort, remoteTerminalId, termiusStats, transferPercent,
   uploadConflicts, validateEntryName, validateHostDraft, visibleEntries,
 } from '../src/lib/remoteHosts.ts';
@@ -92,16 +92,7 @@ test('Termius import summary counts hosts Bento can save', () => {
   assert.deepEqual(termiusStats({ candidates: [candidate('a'), candidate('b', { exists: true }), candidate('c', { importable: false })] }), { hosts: 2, fresh: 1 });
 });
 
-test('Imports count new and updated hosts and can pick every saved one at once', () => {
-  const items = [{ key: 'a', exists: false }, { key: 'b', exists: true }, { key: 'c', exists: true }];
-  assert.deepEqual(importCounts(items, new Set(['a'])), { fresh: 1, updates: 0 });
-  assert.deepEqual(importCounts(items, new Set(['a', 'b', 'gone'])), { fresh: 1, updates: 1 });
-  assert.equal(importButtonLabel({ fresh: 2, updates: 0 }), '导入 2 台主机');
-  assert.equal(importButtonLabel({ fresh: 0, updates: 3 }), '更新 3 台主机');
-  assert.equal(importButtonLabel({ fresh: 2, updates: 1 }), '导入 2 台，更新 1 台');
-  assert.equal(importButtonLabel({ fresh: 0, updates: 0 }), '导入 0 台主机');
-  assert.deepEqual([...chooseExisting(new Set(['a']), ['b', 'c'], true)].sort(), ['a', 'b', 'c']);
-  assert.deepEqual([...chooseExisting(new Set(['a', 'b']), ['b', 'c'], false)], ['a']);
+test('Import summaries count added and updated hosts', () => {
   const hosts = n => Array.from({ length: n }, (_, i) => host(`h${i}`));
   assert.equal(importSummary({ added: hosts(2), updated: [] }), '已导入 2 台主机');
   assert.equal(importSummary({ added: [], updated: hosts(1) }), '已更新 1 台主机');

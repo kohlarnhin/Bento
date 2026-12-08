@@ -64,12 +64,96 @@ pub fn terminal_launch(project_id: &str) -> Option<Result<(PathBuf, portable_pty
         // A password saved in the keychain (from a Termius import) is handed to ssh by the
         // askpass helper; see askpass.rs.
         let key = (host.auth == AuthMethod::Key).then(|| host.key_path.as_deref().map(|key| ssh_args::expand_home(key, home.as_deref()))).flatten();
-        let has_secret = keychain::password(&host.id).is_some() || (key.is_some() && keychain::passphrase(&host.id).is_some());
-        for (name, value) in askpass::environment(&host.id, &host.address, key.as_deref(), has_secret) {
+        // Deciding needs no secret data (no keychain prompt); the secret itself is fetched only
+        // if ssh actually asks for it.
+        let channel = vault::may_have(&host.id).then(|| vault::askpass_channel(&host.id)).flatten();
+        let channel = channel.as_ref().map(|(socket, token)| (socket.as_path(), token.clone()));
+        for (name, value) in askpass::environment(&host.id, &host.address, key.as_deref(), channel) {
             command.env(name, value);
         }
         (cwd, command)
     }))
+}
+
+/// The run's keychain vault (see keychain.rs) and the askpass socket that serves it.
+pub mod vault {
+    use super::{askpass, keychain, lock};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static VAULT: Mutex<keychain::Vault> = Mutex::new(keychain::Vault::EMPTY);
+    static CHANNEL: OnceLock<Option<askpass::channel::Server>> = OnceLock::new();
+
+    fn with<T>(run: impl FnOnce(&mut keychain::Vault, &keychain::SystemStore) -> T) -> T {
+        let store = keychain::SystemStore;
+        let mut vault = lock(&VAULT);
+        let first = !vault.is_loaded();
+        let result = run(&mut vault, &store);
+        if first && vault.is_loaded() {
+            // Secrets of hosts deleted while the vault was not loaded go now.
+            if let Ok(ids) = crate::open_project_db().and_then(|conn| super::hosts::list(&conn)).map(|hosts| hosts.into_iter().map(|host| host.id).collect::<Vec<_>>()) {
+                if let Err(err) = vault.prune(&store, |id| ids.iter().any(|known| known == id)) {
+                    eprintln!("[keychain] {err}");
+                }
+            }
+        }
+        result
+    }
+
+    /// Whether a host may have a saved secret; reads no secret data.
+    pub fn may_have(host_id: &str) -> bool {
+        match VAULT.try_lock() {
+            Ok(vault) => vault.may_have(&keychain::SystemStore, host_id),
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner().may_have(&keychain::SystemStore, host_id),
+            // Being read right now (maybe waiting on a keychain prompt): let ssh ask Bento later.
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
+    pub fn password(host_id: &str) -> Option<String> {
+        with(|vault, store| vault.secret(store, &super::termius::password_account(host_id)))
+    }
+
+    pub fn passphrase(host_id: &str) -> Option<String> {
+        with(|vault, store| vault.secret(store, &super::termius::passphrase_account(host_id)))
+    }
+
+    pub fn values(accounts: &[String]) -> Result<Vec<(String, Option<String>)>, String> {
+        with(|vault, store| vault.values(store, accounts))
+    }
+
+    pub fn update(changes: &[(String, Option<String>)]) -> Result<(), String> {
+        with(|vault, store| vault.update(store, changes))
+    }
+
+    pub fn forget_host(host_id: &str) -> Result<(), String> {
+        lock(&VAULT).forget_host(&keychain::SystemStore, host_id)
+    }
+
+    /// The socket and a fresh token for one terminal of `host_id`; None if the socket could
+    /// not be set up (ssh then simply asks on the terminal).
+    pub fn askpass_channel(host_id: &str) -> Option<(PathBuf, String)> {
+        #[cfg(unix)]
+        {
+            let server = CHANNEL.get_or_init(|| {
+                // SAFETY: getuid has no preconditions.
+                let dir = std::env::temp_dir().join(format!("bento-askpass-{}", unsafe { libc::getuid() }));
+                let lookup: askpass::channel::Lookup = Arc::new(|host: &str, kind: &str| match kind {
+                    "password" => password(host),
+                    "passphrase" => passphrase(host),
+                    _ => None,
+                });
+                askpass::channel::Server::start(&dir, lookup).map_err(|err| eprintln!("[askpass] {err}")).ok()
+            }).as_ref()?;
+            let token = server.grant(host_id).map_err(|err| eprintln!("[askpass] {err}")).ok()?;
+            Some((server.path().to_path_buf(), token))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = host_id;
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -189,7 +273,7 @@ pub async fn remote_host_delete(state: State<'_, RemoteState>, terminals: State<
         move || {
             terminals.close(&terminal_id);
             hosts::delete(&crate::open_project_db()?, &id)?;
-            if let Err(err) = keychain::forget_host(&id) {
+            if let Err(err) = vault::forget_host(&id) {
                 eprintln!("[remote] {err}");
             }
             Ok::<_, String>(())
@@ -394,21 +478,28 @@ fn import_termius(plan: &termius::model::Plan, ids: &[String], with_passwords: b
         let key_path = host.key.and_then(|index| written.paths.get(&plan.keys[index].entity)).map(|path| termius::local::tilde(path, &home));
         hosts::ImportItem { draft: termius::draft(host, key_path), source: Some(termius::source(host)) }
     }).collect();
-    // Keychain entries written so far, with what they held before (restored if the import fails).
-    let mut stored: Vec<(String, Option<String>)> = Vec::new();
+    // Secrets the import replaced, restored if it fails after writing them.
+    let mut replaced: Option<Vec<(String, Option<String>)>> = None;
     let result = hosts::import_with(&conn, items, |imported| {
         if !with_passwords {
             return Ok(());
         }
+        let mut changes: Vec<(String, Option<String>)> = Vec::new();
         for item in imported {
             let source = selected[item.index];
             let key = source.key.map(|index| &plan.keys[index]);
             for (account, secret) in termius::secrets(source, key, &item.host.id) {
-                let before = if item.previous.is_some() { keychain::get(&account)? } else { None };
-                keychain::set(&account, &secret)?;
-                stored.push((account, before));
+                changes.push((account, Some(secret)));
             }
         }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        // All secrets go into the one vault item with a single keychain write.
+        let accounts: Vec<String> = changes.iter().map(|(account, _)| account.clone()).collect();
+        let before = vault::values(&accounts)?;
+        vault::update(&changes)?;
+        replaced = Some(before);
         Ok(())
     });
     match result {
@@ -423,11 +514,8 @@ fn import_termius(plan: &termius::model::Plan, ids: &[String], with_passwords: b
             Ok(imported)
         }
         Err(err) => {
-            for (account, before) in stored.iter().rev() {
-                let _ = match before {
-                    Some(secret) => keychain::set(account, secret),
-                    None => keychain::delete(account),
-                };
+            if let Some(before) = &replaced {
+                let _ = vault::update(before);
             }
             written.rollback();
             Err(format!("{err}。本次没有导入任何主机"))
@@ -484,8 +572,8 @@ pub async fn sftp_connect(
     let (host, saved_password, saved_passphrase) = tauri::async_runtime::spawn_blocking({
         let id = host_id.clone();
         move || host(&id).map(|host| {
-            let saved_password = if need_password { keychain::password(&id) } else { None };
-            let saved_passphrase = if need_passphrase { keychain::passphrase(&id) } else { None };
+            let saved_password = if need_password { vault::password(&id) } else { None };
+            let saved_passphrase = if need_passphrase { vault::passphrase(&id) } else { None };
             (host, saved_password, saved_passphrase)
         })
     }).await.map_err(|err| format!("连接失败：{err}"))??;
@@ -569,7 +657,7 @@ pub async fn sftp_sudo_begin(
         Some(password) => vec![password.clone()],
         None => {
             let remembered = lock(&state.sudo_passwords).get(&host_id).cloned();
-            let saved = tauri::async_runtime::spawn_blocking({ let id = host_id.clone(); move || keychain::password(&id) })
+            let saved = tauri::async_runtime::spawn_blocking({ let id = host_id.clone(); move || vault::password(&id) })
                 .await.ok().flatten();
             let login = lock(&state.secrets).get(&host_id).and_then(|secrets| secrets.password.clone());
             let mut list = Vec::new();

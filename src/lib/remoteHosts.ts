@@ -57,25 +57,6 @@ export function termiusStats(scan: Pick<TermiusScan, 'candidates'>): { hosts: nu
   return { hosts: importable.length, fresh: importable.filter(item => !item.exists).length };
 }
 
-/** How many chosen import candidates are new and how many are saved hosts that will be updated. */
-export function importCounts(items: { key: string; exists: boolean }[], chosen: ReadonlySet<string>): { fresh: number; updates: number } {
-  const picked = items.filter(item => chosen.has(item.key));
-  return { fresh: picked.filter(item => !item.exists).length, updates: picked.filter(item => item.exists).length };
-}
-
-/** The import button: 导入 2 台主机 / 更新 1 台主机 / 导入 2 台，更新 1 台. */
-export function importButtonLabel({ fresh, updates }: { fresh: number; updates: number }): string {
-  if (fresh && updates) return `导入 ${fresh} 台，更新 ${updates} 台`;
-  return updates ? `更新 ${updates} 台主机` : `导入 ${fresh} 台主机`;
-}
-
-/** `chosen` with every saved (already added) candidate turned on or off. */
-export function chooseExisting(chosen: ReadonlySet<string>, existing: string[], on: boolean): Set<string> {
-  const next = new Set(chosen);
-  for (const key of existing) if (on) next.add(key); else next.delete(key);
-  return next;
-}
-
 /** The toast after an import. */
 export function importSummary(result: SshImportResult): string {
   const added = result.added.length;
