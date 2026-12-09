@@ -13,7 +13,7 @@ use russh::keys::{self, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, P
 use russh::MethodKind;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileType, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileType, StatusCode};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -702,6 +702,12 @@ pub fn partial_path(local: &Path) -> PathBuf {
 
 /// Streams a remote file to `local`, through a hidden partial file that is renamed at the end.
 pub async fn download(sftp: &SftpSession, remote: &str, local: &Path, cancel: &AtomicBool, progress: &mut Progress<'_>) -> Result<u64, String> {
+    download_with(sftp, remote, local, true, cancel, progress).await
+}
+
+/// `sync`: flush the file to disk before renaming it into place. Folder downloads skip this for
+/// speed (thousands of small files), as scp and rsync do.
+pub async fn download_with(sftp: &SftpSession, remote: &str, local: &Path, sync: bool, cancel: &AtomicBool, progress: &mut Progress<'_>) -> Result<u64, String> {
     let mut source = sftp.open(remote).await.map_err(|error| describe(&error))?;
     progress.total = source.metadata().await.ok().and_then(|metadata| metadata.size);
     let partial = partial_path(local);
@@ -723,7 +729,9 @@ pub async fn download(sftp: &SftpSession, remote: &str, local: &Path, cancel: &A
             progress.update(done, false);
         }
         target.flush().await.map_err(|error| format!("写入本地文件失败：{error}"))?;
-        target.sync_all().await.map_err(|error| format!("写入本地文件失败：{error}"))?;
+        if sync {
+            target.sync_all().await.map_err(|error| format!("写入本地文件失败：{error}"))?;
+        }
         Ok(done)
     };
     let result = copy.await;
@@ -736,51 +744,6 @@ pub async fn download(sftp: &SftpSession, remote: &str, local: &Path, cancel: &A
         }
         Err(error) => {
             let _ = tokio::fs::remove_file(&partial).await;
-            Err(error)
-        }
-    }
-}
-
-/// Streams `local` to the remote path. A partly written remote file is removed on failure.
-pub async fn upload(sftp: &SftpSession, local: &Path, remote: &str, cancel: &AtomicBool, progress: &mut Progress<'_>) -> Result<u64, String> {
-    let mut source = tokio::fs::File::open(local).await.map_err(|error| format!("无法读取 {}：{error}", local.display()))?;
-    let metadata = source.metadata().await.map_err(|error| format!("无法读取 {}：{error}", local.display()))?;
-    if metadata.is_dir() {
-        return Err("暂不支持上传文件夹，请选择文件".into());
-    }
-    progress.total = Some(metadata.len());
-    let mut target = sftp.open_with_flags(remote, OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE)
-        .await.map_err(|error| describe(&error))?;
-    let copy = async {
-        let mut buffer = vec![0u8; CHUNK];
-        let mut done = 0u64;
-        progress.update(0, true);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(CANCELLED.to_string());
-            }
-            let read = source.read(&mut buffer).await.map_err(|error| format!("读取本地文件失败：{error}"))?;
-            if read == 0 {
-                break;
-            }
-            target.write_all(&buffer[..read]).await.map_err(|error| describe(&SftpError::from(error)))?;
-            done += read as u64;
-            progress.update(done, false);
-        }
-        target.shutdown().await.map_err(|error| describe(&SftpError::from(error)))?;
-        Ok(done)
-    };
-    let result = copy.await;
-    let _ = target.close().await;
-    match result {
-        Ok(done) => {
-            progress.update(done, true);
-            Ok(done)
-        }
-        Err(error) => {
-            if !is_disconnected(&error) {
-                let _ = sftp.remove_file(remote).await;
-            }
             Err(error)
         }
     }
@@ -947,7 +910,8 @@ mod tests {
             let cancel = AtomicBool::new(false);
             let mut reports = 0;
             let remote_file = join(&folder, "payload.bin");
-            let sent = upload(sftp, &original, &remote_file, &cancel, &mut Progress::new(|_, total| { reports += 1; assert_eq!(total, Some(3_000_000)); })).await.unwrap();
+            use super::super::tree::{Plain, Remote};
+            let sent = Plain(sftp).put(&original, &remote_file, false, None, &cancel, &mut Progress::new(|_, total| { reports += 1; assert_eq!(total, Some(3_000_000)); })).await.unwrap();
             assert_eq!(sent, 3_000_000);
             assert!(reports >= 2);
 
@@ -968,7 +932,7 @@ mod tests {
             assert_eq!(download(sftp, &renamed, &cancelled, &cancel, &mut Progress::new(|_, _| {})).await.unwrap_err(), CANCELLED);
             assert!(!cancelled.exists() && !partial_path(&cancelled).exists());
             let partial_remote = join(&root, "partial.bin");
-            assert_eq!(upload(sftp, &original, &partial_remote, &cancel, &mut Progress::new(|_, _| {})).await.unwrap_err(), CANCELLED);
+            assert_eq!(Plain(sftp).put(&original, &partial_remote, false, None, &cancel, &mut Progress::new(|_, _| {})).await.unwrap_err(), CANCELLED);
             assert!(!sftp.try_exists(partial_remote.as_str()).await.unwrap());
 
             assert!(list(sftp, &join(&root, "missing")).await.unwrap_err().contains("不存在"));

@@ -4,14 +4,17 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import {
-  ArrowDown, ArrowUp, ChevronRight, Download, File, FilePen, FileUp, Folder, FolderPlus, Link2, Pencil, RefreshCw, ShieldAlert, TextCursorInput, Trash2,
-  TriangleAlert, Upload, X,
+  ArrowDown, ArrowUp, ChevronDown, ChevronRight, Download, File, FilePen, FileUp, Folder, FolderPlus, FolderUp, Link2, Pencil, RefreshCw, ShieldAlert,
+  TextCursorInput, Trash2, TriangleAlert, Upload, X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import type { SftpConnectResponse, SftpEntry, SftpListing, SftpPrompt, SftpTransferProgress, SshHost } from '../types';
+import type {
+  SftpConnectResponse, SftpEntry, SftpListing, SftpProblem, SftpPrompt, SftpTransferProgress, SftpTreePlan, SftpTreeSummary, SshHost,
+} from '../types';
 import {
-  baseName, breadcrumbs, formatMode, formatModified, formatSize, hostTarget, isDisconnectedError, isPermissionError, joinRemote, parentPath,
-  sudoWriteTitle, transferPercent, uploadConflicts, validateEntryName, validateTypedPath, visibleEntries,
+  CONFLICT_LIST_LIMIT, EXISTS_SKIPPED, baseName, batchName, breadcrumbs, filesToCopy, formatMode, formatModified, formatSize, hasPermissionFailure, hostTarget,
+  isDisconnectedError, isPermissionError, joinRemote, overwriteChoice, parentPath, selectionState, sudoWriteTitle, summaryCounts, summaryTitle,
+  transferPercent, treeProgressText, treeResultText, validateEntryName, validateTypedPath, visibleEntries,
 } from '../lib/remoteHosts';
 import { setFilesConnected } from '../lib/remoteSessions';
 import { HostKeyChangedDialog } from './HostKeyNotice';
@@ -54,14 +57,25 @@ interface Transfer {
   direction: 'up' | 'down';
   done: number;
   total: number | null;
-  state: 'running' | 'done' | 'error' | 'cancelled';
+  /** preparing: a folder transfer finding out what to copy. partial: finished with failures. */
+  state: 'preparing' | 'running' | 'done' | 'partial' | 'error' | 'cancelled';
   error?: string;
+  /** Folder transfers. */
+  files?: [number, number];
+  current?: string;
+  scanning?: boolean;
+  summary?: SftpTreeSummary;
+  /** Runs the same transfer again (offered as a sudo retry when files failed for lack of permission). */
+  retry?: () => void;
 }
+const isActive = (transfer: Transfer) => transfer.state === 'running' || transfer.state === 'preparing';
+/** The answer about existing files: the ones to overwrite (null = all), or undefined to cancel. */
+type ConflictAnswer = string[] | null | undefined;
+interface ConflictAsk { direction: Transfer['direction']; plan: SftpTreePlan; resolve: (answer: ConflictAnswer) => void }
 type Edit =
   | { kind: 'mkdir' }
   | { kind: 'rename'; entry: SftpEntry }
-  | { kind: 'delete'; entry: SftpEntry }
-  | { kind: 'overwrite'; paths: string[]; names: string[] };
+  | { kind: 'delete'; entry: SftpEntry };
 
 const preventImeSubmit = (event: React.KeyboardEvent) => {
   if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
@@ -118,13 +132,11 @@ function EditDialog({ edit, onClose, onConfirm }: { edit: Edit; onClose: () => v
   }, []);
   const naming = edit.kind === 'mkdir' || edit.kind === 'rename';
   const problem = naming ? validateEntryName(value) : null;
-  const title = edit.kind === 'mkdir' ? '新建文件夹' : edit.kind === 'rename' ? '重命名'
-    : edit.kind === 'delete' ? `删除「${edit.entry.name}」？` : `覆盖 ${edit.names.length} 个同名文件？`;
+  const title = edit.kind === 'mkdir' ? '新建文件夹' : edit.kind === 'rename' ? '重命名' : `删除「${edit.entry.name}」？`;
   const description = edit.kind === 'delete'
     ? edit.entry.kind === 'dir' && !edit.entry.link ? '文件夹及其中的所有内容都会从服务器上删除，无法恢复。' : '文件会从服务器上删除，无法恢复。'
-    : edit.kind === 'overwrite' ? `当前文件夹已有：${edit.names.join('、')}。上传会替换这些文件。`
     : edit.kind === 'rename' ? `为「${edit.entry.name}」输入新名称。` : '在当前文件夹中创建。';
-  const destructive = edit.kind === 'delete' || edit.kind === 'overwrite';
+  const destructive = edit.kind === 'delete';
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
     <DialogContent className="max-w-sm" hideClose={busy} data-sftp-edit={edit.kind}>
       <DialogHeader><DialogTitle className="break-all">{title}</DialogTitle><DialogDescription className="break-all">{description}</DialogDescription></DialogHeader>
@@ -140,7 +152,7 @@ function EditDialog({ edit, onClose, onConfirm }: { edit: Edit; onClose: () => v
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" disabled={busy} onClick={onClose}>取消</Button>
           <Button type="submit" variant={destructive ? 'destructive' : 'default'} disabled={busy || !!problem}>
-            {busy ? '处理中…' : edit.kind === 'delete' ? '删除' : edit.kind === 'overwrite' ? '覆盖并上传' : edit.kind === 'mkdir' ? '创建' : '重命名'}
+            {busy ? '处理中…' : edit.kind === 'delete' ? '删除' : edit.kind === 'mkdir' ? '创建' : '重命名'}
           </Button>
         </div>
       </form>
@@ -216,6 +228,102 @@ function WriteConfirmDialog({ ask, onClose }: { ask: WriteAsk; onClose: (ok: boo
   </Dialog>;
 }
 
+/** Files that already exist at the destination: overwrite the ticked ones, keep the rest. */
+function ConflictDialog({ ask, onClose }: { ask: ConflictAsk; onClose: (answer: ConflictAnswer) => void }) {
+  const { plan, direction } = ask;
+  const conflicts = plan.conflicts;
+  const single = conflicts.length === 1;
+  const pickable = !single && conflicts.length <= CONFLICT_LIST_LIMIT;
+  const [chosen, setChosen] = useState<Set<string>>(() => new Set(conflicts));
+  const state = selectionState(conflicts.length, chosen.size);
+  const all = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (all.current) all.current.indeterminate = state === 'some'; }, [state]);
+  const where = direction === 'up' ? '服务器上' : '本地';
+  const verb = direction === 'up' ? '上传' : '下载';
+  const fresh = plan.files - conflicts.length;
+  const toggle = (path: string) => setChosen(previous => {
+    const next = new Set(previous);
+    if (next.has(path)) next.delete(path); else next.add(path);
+    return next;
+  });
+  return <Dialog open onOpenChange={open => { if (!open) onClose(undefined); }}>
+    <DialogContent className="max-w-lg" data-sftp-conflicts={conflicts.length}>
+      <DialogHeader>
+        <DialogTitle className="break-all">{single ? `「${baseName(conflicts[0])}」在${where}已存在` : `${conflicts.length} 个文件在${where}已存在`}</DialogTitle>
+        <DialogDescription className="break-words">
+          {single ? `${conflicts[0]} 已存在，覆盖会用新文件替换它。` : pickable ? '勾选的文件会被覆盖，未勾选的保留原文件。' : '可以全部覆盖，或全部跳过、保留原文件。'}
+          {plan.dirs > 0 ? '同名文件夹会合并，其中已有的其他文件不受影响。' : ''}
+          {fresh > 0 ? `另有 ${fresh} 个新文件会直接${verb}。` : ''}
+        </DialogDescription>
+      </DialogHeader>
+      {pickable && <div className="h1-group sftp-conflicts">
+        <label className="sftp-conflict sftp-conflict-all">
+          <input ref={all} type="checkbox" checked={state === 'all'} onChange={() => setChosen(state === 'all' ? new Set() : new Set(conflicts))} data-sftp-conflict-all />
+          <span>全选</span><small className="ml-auto tabular-nums">已选 {chosen.size} / {conflicts.length}</small>
+        </label>
+        <ul>{conflicts.map(path => <li key={path}><label className="sftp-conflict">
+          <input type="checkbox" checked={chosen.has(path)} onChange={() => toggle(path)} data-sftp-conflict={path} />
+          <span className="min-w-0 truncate font-mono text-[12px]" title={path}>{path}</span>
+        </label></li>)}</ul>
+      </div>}
+      {!single && !pickable && <ul className="h1-group sftp-conflicts px-3 py-2 font-mono text-[12px]">
+        {conflicts.slice(0, 8).map(path => <li key={path} className="truncate py-0.5" title={path}>{path}</li>)}
+        <li className="py-0.5 font-sans text-muted-foreground">……共 {conflicts.length} 个</li>
+      </ul>}
+      <div className="flex justify-end gap-2">
+        <Button variant="outline" onClick={() => onClose(undefined)}>取消</Button>
+        <Button variant="outline" onClick={() => onClose([])} data-sftp-skip-all>{single ? '跳过' : '全部跳过'}</Button>
+        <Button variant="destructive" disabled={chosen.size === 0} onClick={() => onClose(overwriteChoice(conflicts, chosen))} data-sftp-overwrite>
+          {single ? '覆盖' : state === 'all' ? '全部覆盖' : `覆盖所选 ${chosen.size} 个`}</Button>
+      </div>
+    </DialogContent>
+  </Dialog>;
+}
+
+function ProblemList({ title, items, reasons = true }: { title: string; items: SftpProblem[]; reasons?: boolean }) {
+  const shown = items.slice(0, 300);
+  return <section className="sftp-summary-section">
+    <h3>{title}（{items.length}）</h3>
+    <ul className="h1-group sftp-summary-list">
+      {shown.map(item => <li key={item.path}>
+        <span className="select-text break-all font-mono text-[12px]">{item.path}</span>
+        {reasons && <small className="break-words">{item.reason}</small>}
+      </li>)}
+      {items.length > shown.length && <li><small>另有 {items.length - shown.length} 项未列出</small></li>}
+    </ul>
+  </section>;
+}
+
+/** What a folder transfer left undone, and why. */
+function SummaryDialog({ transfer, summary, sudoRetry, onSudo, onClose }: {
+  transfer: Transfer; summary: SftpTreeSummary; sudoRetry: boolean; onSudo: () => void; onClose: () => void;
+}) {
+  const chosen = summary.skipped.filter(item => item.reason === EXISTS_SKIPPED);
+  const skipped = summary.skipped.filter(item => item.reason !== EXISTS_SKIPPED);
+  const verb = transfer.direction === 'up' ? '上传' : '下载';
+  return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+    <DialogContent className="max-w-lg" data-sftp-summary>
+      <DialogHeader>
+        <DialogTitle>{summaryTitle(transfer.direction, summary)}</DialogTitle>
+        <DialogDescription className="break-all">
+          {transfer.name} · {formatSize(summary.bytes)}{summary.dirs ? ` · 新建 ${summary.dirs} 个文件夹` : ''}
+        </DialogDescription>
+      </DialogHeader>
+      <div className="max-h-[52vh] space-y-3 overflow-y-auto">
+        {summary.cancelled && <p className="text-[12.5px] text-muted-foreground">已完成的文件保留在目标位置，取消时正在传输的文件没有留下半截。</p>}
+        {summary.failed.length > 0 && <ProblemList title="失败" items={summary.failed} />}
+        {skipped.length > 0 && <ProblemList title="已跳过" items={skipped} />}
+        {chosen.length > 0 && <ProblemList title="已存在，按你的选择保留原文件" items={chosen} reasons={false} />}
+      </div>
+      {sudoRetry && <p className="text-[12px] text-muted-foreground">用 sudo 以 root 身份重新{verb}时，已传好的文件会再询问一次，选「全部跳过」即可只补传失败的文件。</p>}
+      <div className="flex justify-end gap-2">
+        {sudoRetry && <Button variant="outline" className="gap-1.5" onClick={onSudo} data-sftp-summary-sudo><ShieldAlert />使用 sudo 重试</Button>}
+        <Button onClick={onClose}>好</Button>
+      </div>
+    </DialogContent>
+  </Dialog>;
+}
+
 export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   host: SshHost;
   active: boolean;
@@ -235,6 +343,9 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   });
   const [edit, setEdit] = useState<Edit | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; entry: SftpEntry } | null>(null);
+  const [uploadMenu, setUploadMenu] = useState<HTMLElement | null>(null);
+  const [conflictAsk, setConflictAsk] = useState<ConflictAsk | null>(null);
+  const [summaryOf, setSummaryOf] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [dropping, setDropping] = useState(false);
   const [sudo, setSudoState] = useState(false);
@@ -373,8 +484,11 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   useEffect(() => {
     const unlisten = listen<SftpTransferProgress>('sftp-transfer', ({ payload }) => {
       if (payload.hostId !== hostId) return;
-      setTransfers(previous => previous.map(item => item.id === payload.transferId && item.state === 'running'
-        ? { ...item, done: payload.done, total: payload.total } : item));
+      setTransfers(previous => previous.map(item => item.id === payload.transferId && isActive(item)
+        ? {
+          ...item, done: payload.done, total: payload.total, files: payload.files ?? item.files, current: payload.current ?? item.current,
+          scanning: !!payload.scanning, state: payload.scanning ? 'preparing' : 'running',
+        } : item));
     });
     return () => { void unlisten.then(stop => stop()); };
   }, [hostId]);
@@ -386,7 +500,7 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   const runTransfer = useCallback(async (direction: Transfer['direction'], name: string, run: (id: string) => Promise<unknown>,
     retry?: () => Promise<unknown>) => {
     const id = crypto.randomUUID();
-    setTransfers(previous => [...previous.filter(item => item.state === 'running' || previous.length < 6), { id, name, direction, done: 0, total: null, state: 'running' }]);
+    setTransfers(previous => [...previous.filter(item => isActive(item) || previous.length < 6), { id, name, direction, done: 0, total: null, state: 'running' }]);
     try {
       await run(id);
       setTransfers(previous => previous.map(item => item.id === id ? { ...item, state: 'done', done: item.total ?? item.done } : item));
@@ -399,36 +513,110 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     }
   }, [fail]);
 
-  const upload = useCallback(async (paths: string[], dir: string): Promise<void> => {
+  /** Asks what to do with files that already exist at the destination. */
+  const askConflicts = useCallback((direction: Transfer['direction'], plan: SftpTreePlan) =>
+    new Promise<ConflictAnswer>(resolve => setConflictAsk({ direction, plan, resolve })), []);
+
+  /** Plans a file/folder transfer, asks about existing files, then runs it. Resolves with its result. */
+  const runTree = useCallback(async (direction: Transfer['direction'], name: string, prepare: (id: string) => Promise<SftpTreePlan>,
+    retry?: () => void): Promise<{ id: string; summary: SftpTreeSummary } | null> => {
+    const id = crypto.randomUUID();
+    const patch = (change: Partial<Transfer>) => setTransfers(previous => previous.map(item => item.id === id ? { ...item, ...change } : item));
+    setTransfers(previous => [...previous.filter(item => isActive(item) || previous.length < 6),
+      { id, name, direction, done: 0, total: null, state: 'preparing', scanning: true }]);
+    try {
+      const plan = await prepare(id);
+      if (!mounted.current) return null;
+      let overwrite: string[] | null = null;
+      if (plan.conflicts.length) {
+        const answer = await askConflicts(direction, plan);
+        if (answer === undefined) {
+          void invoke('sftp_tree_discard', { transferId: id }).catch(() => undefined);
+          patch({ state: 'cancelled', scanning: false });
+          return null;
+        }
+        overwrite = answer;
+      }
+      patch({ state: 'running', scanning: false, done: 0, total: plan.bytes, files: [0, filesToCopy(plan, overwrite)], current: undefined });
+      const summary = await invoke<SftpTreeSummary>('sftp_tree_run', { hostId, transferId: id, overwrite });
+      patch({
+        state: summary.cancelled ? 'cancelled' : summaryCounts(summary).failed ? 'partial' : 'done',
+        summary, retry, files: [summary.files, summary.filesTotal], done: summary.bytes, current: undefined,
+      });
+      return { id, summary };
+    } catch (error) {
+      const cancelled = String(error) === '已取消';
+      patch({ state: cancelled ? 'cancelled' : 'error', error: String(error), scanning: false });
+      if (!cancelled) fail(error, retry ? async () => retry() : undefined);
+      return null;
+    }
+  }, [hostId, askConflicts, fail]);
+
+  /** One toast for a finished transfer; details are a click away when something was left out. */
+  const report = useCallback((id: string, direction: Transfer['direction'], label: string, summary: SftpTreeSummary, where: string) => {
+    const counts = summaryCounts(summary);
+    const verb = direction === 'up' ? '上传' : '下载';
+    const details = { label: '查看详情', onClick: () => setSummaryOf(id) };
+    if (summary.cancelled) {
+      toast.info(`已取消${verb}${label}`, { description: `完成 ${summary.files} / ${summary.filesTotal} 个文件，已完成的保留`, action: details });
+    } else if (counts.failed || counts.skipped) {
+      const parts = [counts.failed ? `${counts.failed} 项失败` : '', counts.skipped ? `${counts.skipped} 项已跳过` : ''].filter(Boolean);
+      toast.warning(summaryTitle(direction, summary), { description: `${parts.join('，')}，可查看原因`, action: details });
+    } else if (!summary.files && counts.chosen) {
+      toast.info(`没有${verb}文件`, { description: `已跳过 ${counts.chosen} 个同名文件` });
+    } else {
+      const parts = [`${summary.files} 个文件`, counts.chosen ? `跳过 ${counts.chosen} 个同名文件` : '', where].filter(Boolean);
+      toast.success(`已${verb}${label}`, { description: parts.join(' · ') });
+    }
+  }, []);
+
+  const pathRef = useRef('');
+  pathRef.current = listing?.path ?? '';
+  const startUpload = useCallback(async (paths: string[], dir: string): Promise<void> => {
+    if (!paths.length) return;
     if (!(await confirmWrite('上传', paths.map(local => joinRemote(dir, baseName(local)))))) return;
     const asRoot = sudoRef.current;
-    for (const [index, local] of paths.entries()) {
-      if (!mounted.current) return;
-      const ok = await runTransfer('up', baseName(local), id => invoke('sftp_upload', { hostId, transferId: id, local, remoteDir: dir, sudo: asRoot }),
-        asRoot ? undefined : () => upload(paths.slice(index), dir));
-      // The rest needs the same permission; the 使用 sudo action retries them together.
-      if (!ok && !asRoot && !sudoRef.current) break;
-    }
-    if (mounted.current) await load(dir);
-  }, [hostId, runTransfer, load, confirmWrite]);
+    const name = batchName(paths);
+    const result = await runTree('up', name,
+      transferId => invoke<SftpTreePlan>('sftp_upload_prepare', { hostId, transferId, paths, remoteDir: dir, sudo: asRoot }),
+      asRoot ? undefined : () => { void startUploadRef.current(paths, dir); });
+    if (!mounted.current || !result) return;
+    if (pathRef.current === dir) await load(dir);
+    report(result.id, 'up', paths.length > 1 ? name : `「${name}」`, result.summary, dir);
+  }, [hostId, runTree, report, load, confirmWrite]);
+  const startUploadRef = useRef(startUpload);
+  startUploadRef.current = startUpload;
 
+  /** Files and folders chosen or dropped from Finder go into the folder being shown. */
   const requestUpload = useCallback((paths: string[]) => {
     if (!ready || !paths.length) return;
-    const names = uploadConflicts(paths, listing.entries);
-    if (names.length) setEdit({ kind: 'overwrite', paths, names });
-    else void upload(paths, listing.path);
-  }, [ready, listing, upload]);
+    void startUpload(paths, listing.path);
+  }, [ready, listing, startUpload]);
 
-  const chooseUpload = async () => {
+  const chooseUpload = async (directory: boolean) => {
     try {
-      const chosen = await open({ multiple: true, directory: false });
+      const chosen = await open({ multiple: true, directory, title: directory ? '选择要上传的文件夹' : '选择要上传的文件' });
       const paths = Array.isArray(chosen) ? chosen : typeof chosen === 'string' ? [chosen] : [];
       requestUpload(paths);
-    } catch (error) { toast.error(`选择文件失败：${error}`); }
+    } catch (error) { toast.error(`选择${directory ? '文件夹' : '文件'}失败：${error}`); }
+  };
+
+  /** A remote folder, with everything in it, into a local folder the user picks. */
+  const downloadFolder = async (entry: SftpEntry, chosen?: string): Promise<void> => {
+    try {
+      const picked = chosen ?? await open({ directory: true, multiple: false, canCreateDirectories: true, title: `选择「${entry.name}」的保存位置` });
+      const local = typeof picked === 'string' ? picked : null;
+      if (!local) return;
+      const asRoot = sudoRef.current;
+      const result = await runTree('down', entry.name,
+        transferId => invoke<SftpTreePlan>('sftp_download_prepare', { hostId, transferId, remote: entry.path, localDir: local, sudo: asRoot }),
+        asRoot ? undefined : () => { void downloadRef.current(entry, local); });
+      if (result && mounted.current) report(result.id, 'down', `「${entry.name}」`, result.summary, `${local.replace(/\/+$/u, '')}/${entry.name}`);
+    } catch (error) { toast.error(`下载失败：${error}`); }
   };
 
   const download = async (entry: SftpEntry, chosen?: string): Promise<void> => {
-    if (entry.kind === 'dir') { toast.info('暂不支持下载文件夹，请进入文件夹后逐个下载文件'); return; }
+    if (entry.kind === 'dir') { await downloadFolder(entry, chosen); return; }
     try {
       const local = chosen ?? await save({ defaultPath: entry.name, title: `下载「${entry.name}」` });
       if (!local) return;
@@ -561,8 +749,9 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     setSelected(entry.path);
     setMenu({ x, y, entry });
   };
-  const running = transfers.filter(item => item.state === 'running').length;
+  const running = transfers.filter(isActive).length;
   const parent = path ? parentPath(path) : null;
+  const summaryTransfer = transfers.find(item => item.id === summaryOf);
 
   const actionButton = (label: string, icon: React.ReactNode, onClick: () => void, disabled = false, extra?: Record<string, string>) =>
     <ActionTooltip label={label}><Button variant="outline" size="icon-sm" aria-label={label} disabled={disabled} onClick={onClick} {...extra}>{icon}</Button></ActionTooltip>;
@@ -607,7 +796,9 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
           className="sftp-sudo-toggle" onClick={toggleSudo} data-sftp-sudo-toggle data-active={sudo || undefined}><ShieldAlert /></Button>
       </ActionTooltip>
       {actionButton('新建文件夹', <FolderPlus />, () => setEdit({ kind: 'mkdir' }), !ready, { 'data-sftp-mkdir': '' })}
-      <Button size="sm" className="gap-1.5" disabled={!ready} onClick={() => { void chooseUpload(); }} data-sftp-upload><Upload />上传</Button>
+      <Button size="sm" className="gap-1.5 pr-2" disabled={!ready} aria-haspopup="menu" aria-expanded={!!uploadMenu}
+        onClick={event => { const button = event.currentTarget; setUploadMenu(previous => previous ? null : button); }} data-sftp-upload>
+        <Upload />上传<ChevronDown className="size-3.5 opacity-70" aria-hidden="true" /></Button>
     </div>
 
     <div ref={list} className="h1-group sftp-list" data-dropping={dropping || undefined} data-workspace-content>
@@ -635,13 +826,14 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
               <span className="sftp-row-actions">
                 {editable(entry) && <button type="button" title="编辑" aria-label={`编辑 ${entry.name}`} data-sftp-edit-entry
                   onClick={event => { event.stopPropagation(); onOpenFile?.(entry); }}><FilePen /></button>}
-                {entry.kind !== 'dir' && <button type="button" title="下载" aria-label={`下载 ${entry.name}`} onClick={event => { event.stopPropagation(); void download(entry); }}><Download /></button>}
+                <button type="button" title={entry.kind === 'dir' ? '下载文件夹' : '下载'} aria-label={`下载 ${entry.name}`} data-sftp-download-entry
+                  onClick={event => { event.stopPropagation(); void download(entry); }}><Download /></button>
                 <button type="button" title="重命名" aria-label={`重命名 ${entry.name}`} onClick={event => { event.stopPropagation(); setEdit({ kind: 'rename', entry }); }}><Pencil /></button>
                 <button type="button" title="删除" aria-label={`删除 ${entry.name}`} onClick={event => { event.stopPropagation(); setEdit({ kind: 'delete', entry }); }}><Trash2 /></button>
               </span>
             </div>;
           })}
-          {!entries.length && <p className="sftp-empty">{listing.entries.length ? '只有隐藏文件，打开「隐藏文件」开关可查看' : '此文件夹为空，可拖入文件上传'}</p>}
+          {!entries.length && <p className="sftp-empty">{listing.entries.length ? '只有隐藏文件，打开「隐藏文件」开关可查看' : '此文件夹为空，可拖入文件或文件夹上传'}</p>}
         </div>
       </> : <div className="sftp-state" role="status">
         {phase === 'idle' || phase === 'connecting' || phase === 'prompt' ? <><RefreshCw className="size-5 text-muted-foreground motion-safe:animate-spin" aria-hidden="true" />
@@ -655,29 +847,41 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
 
     {transfers.length > 0 && <section className="h1-group sftp-transfers" aria-label="传输" data-workspace-content>
       <header><span>传输{running ? ` · ${running} 个进行中` : ''}</span>
-        {transfers.length > running && <button type="button" className="sftp-clear" onClick={() => setTransfers(previous => previous.filter(item => item.state === 'running'))}>清除已完成</button>}
+        {transfers.length > running && <button type="button" className="sftp-clear" onClick={() => setTransfers(previous => previous.filter(isActive))}>清除已完成</button>}
       </header>
       {transfers.map(item => {
-        const percent = transferPercent(item.done, item.total);
-        return <div key={item.id} className="sftp-transfer" data-state={item.state} data-sftp-transfer={item.direction}>
+        const tree = !!item.files || item.state === 'preparing';
+        const percent = item.state === 'preparing' ? null : transferPercent(item.done, item.total);
+        const status = item.state === 'preparing' ? treeProgressText(item.files, 0, null, true)
+          : item.state === 'running' ? tree ? treeProgressText(item.files, item.done, item.total)
+            : `${formatSize(item.done)}${item.total != null ? ` / ${formatSize(item.total)}` : ''}`
+          : item.summary ? treeResultText(item.summary)
+          : item.state === 'done' ? '完成' : item.state === 'cancelled' ? '已取消' : '失败';
+        const counts = item.summary ? summaryCounts(item.summary) : null;
+        const details = !!counts && (item.summary?.cancelled || counts.failed + counts.skipped + counts.chosen > 0);
+        return <div key={item.id} className="sftp-transfer" data-state={item.state} data-sftp-transfer={item.direction} data-sftp-tree={tree || undefined}>
           {item.direction === 'up' ? <ArrowUp aria-label="上传" /> : <ArrowDown aria-label="下载" />}
           <span className="min-w-0 flex-1">
-            <span className="flex items-baseline gap-2"><span className="truncate">{item.name}</span>
-              <small className="ml-auto shrink-0 tabular-nums">{item.state === 'running'
-                ? `${formatSize(item.done)}${item.total != null ? ` / ${formatSize(item.total)}` : ''}`
-                : item.state === 'done' ? '完成' : item.state === 'cancelled' ? '已取消' : '失败'}</small></span>
-            {item.state === 'running' ? <span className="sftp-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined}>
-              <span style={{ width: `${percent ?? 0}%` }} /></span>
-              : item.state === 'error' && <small className="block truncate text-destructive" title={item.error}>{item.error}</small>}
+            <span className="flex items-baseline gap-2"><span className="truncate" title={item.name}>{item.name}</span>
+              <small className="ml-auto shrink-0 tabular-nums" data-sftp-transfer-status>{status}</small></span>
+            {isActive(item) ? <>
+              <span className="sftp-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined}
+                data-indeterminate={percent == null || undefined}><span style={{ width: `${percent ?? 0}%` }} /></span>
+              {tree && item.current && <small className="sftp-transfer-current" title={item.current}>{item.scanning ? `正在查看 ${item.current}` : item.current}</small>}
+            </> : item.state === 'error' && <small className="block truncate text-destructive" title={item.error}>{item.error}</small>}
           </span>
-          {item.state === 'running' && <button type="button" className="sftp-cancel" aria-label={`取消 ${item.name}`}
+          {details && <button type="button" className="sftp-details" onClick={() => setSummaryOf(item.id)} data-sftp-details>详情</button>}
+          {isActive(item) && <button type="button" className="sftp-cancel" aria-label={`取消 ${item.name}`}
             onClick={() => { void invoke('sftp_cancel', { transferId: item.id }); }}><X /></button>}
         </div>;
       })}
     </section>}
 
     <MotionPresence>{menu && <SidebarMenu x={menu.x} y={menu.y} label={`${menu.entry.name} 操作`} onClose={() => setMenu(null)} items={[
-      ...(menu.entry.kind === 'dir' ? [{ label: '打开', icon: <Folder />, onSelect: () => void load(menu.entry.path) }] : [
+      ...(menu.entry.kind === 'dir' ? [
+        { label: '打开', icon: <Folder />, onSelect: () => void load(menu.entry.path) },
+        { label: '下载…', icon: <Download />, onSelect: () => void download(menu.entry) },
+      ] : [
         ...(editable(menu.entry) ? [{ label: '编辑', icon: <FilePen />, onSelect: () => onOpenFile?.(menu.entry) }] : []),
         { label: '下载…', icon: <Download />, onSelect: () => void download(menu.entry) },
       ]),
@@ -701,8 +905,7 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
         else if (edit.kind === 'rename') {
           const target = joinRemote(parentPath(edit.entry.path) ?? '/', value);
           await write('重命名', [`${edit.entry.path} → ${target}`], asRoot => invoke('sftp_rename', { hostId, path: edit.entry.path, name: value, sudo: asRoot }), dir);
-        } else if (edit.kind === 'delete') await write('删除', [edit.entry.path], asRoot => invoke('sftp_remove', { hostId, path: edit.entry.path, sudo: asRoot }), dir);
-        else { setEdit(null); void upload(edit.paths, dir); return; }
+        } else await write('删除', [edit.entry.path], asRoot => invoke('sftp_remove', { hostId, path: edit.entry.path, sudo: asRoot }), dir);
       } catch (error) {
         if (isDisconnectedError(error)) { setEdit(null); fail(error); return; }
         throw error;
@@ -711,5 +914,18 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     <MotionPresence>{sudoAsk && <SudoDialog key={sudoAsk.stage} host={host} ask={sudoAsk} onCancel={() => finishSudo(false)}
       onConfirm={() => beginSudo()} onPassword={(password, remember) => beginSudo(password, remember)} />}</MotionPresence>
     <MotionPresence>{writeAsk && <WriteConfirmDialog ask={writeAsk} onClose={ok => { setWriteAsk(null); writeAsk.resolve(ok); }} />}</MotionPresence>
+    <MotionPresence>{uploadMenu && <SidebarMenu x={0} y={0} anchor={uploadMenu} label="上传" onClose={() => setUploadMenu(null)} items={[
+      { label: '上传文件…', icon: <FileUp />, onSelect: () => void chooseUpload(false) },
+      { label: '上传文件夹…', icon: <FolderUp />, onSelect: () => void chooseUpload(true) },
+    ]} />}</MotionPresence>
+    <MotionPresence>{conflictAsk && <ConflictDialog ask={conflictAsk} onClose={answer => { setConflictAsk(null); conflictAsk.resolve(answer); }} />}</MotionPresence>
+    <MotionPresence>{summaryTransfer?.summary && <SummaryDialog transfer={summaryTransfer} summary={summaryTransfer.summary}
+      sudoRetry={!sudo && !!summaryTransfer.retry && hasPermissionFailure(summaryTransfer.summary)}
+      onSudo={() => {
+        const again = summaryTransfer.retry;
+        setSummaryOf(null);
+        void requestSudo().then(ok => { if (ok) again?.(); });
+      }}
+      onClose={() => setSummaryOf(null)} />}</MotionPresence>
   </div>;
 }

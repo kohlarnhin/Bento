@@ -1,4 +1,4 @@
-import type { SftpEntry, SshHost, SshHostDraft, SshImportResult, TermiusScan } from '../types';
+import type { SftpEntry, SftpTreePlan, SftpTreeSummary, SshHost, SshHostDraft, SshImportResult, TermiusScan } from '../types';
 import { pinyinMatcher } from './pinyinSearch.ts';
 import { substringMatch } from './sidebarModel.ts';
 
@@ -158,11 +158,66 @@ export function baseName(path: string): string {
   return path.split(/[/\\]/u).filter(Boolean).at(-1) ?? path;
 }
 
-/** Names of the files about to be uploaded that already exist in the folder. */
-export function uploadConflicts(localPaths: string[], entries: SftpEntry[]): string[] {
-  const existing = new Set(entries.map(entry => entry.name));
-  return localPaths.map(baseName).filter(name => existing.has(name));
+/** The transfer row's name for the paths chosen at once. */
+export function batchName(paths: string[]): string {
+  const names = paths.map(baseName);
+  return names.length > 1 ? `「${names[0]}」等 ${names.length} 项` : names[0] ?? '';
 }
+
+/** The backend's reason for an existing file the user chose not to overwrite. */
+export const EXISTS_SKIPPED = '目标位置已有同名文件，按你的选择跳过';
+
+/** How many existing files are listed one by one (with a checkbox each) before choosing. */
+export const CONFLICT_LIST_LIMIT = 200;
+
+export type Selection = 'all' | 'none' | 'some';
+export function selectionState(total: number, chosen: number): Selection {
+  return chosen === 0 ? 'none' : chosen >= total ? 'all' : 'some';
+}
+
+/** The run's `overwrite` argument: null overwrites every existing file, a list only those. */
+export function overwriteChoice(conflicts: string[], chosen: ReadonlySet<string>): string[] | null {
+  return conflicts.every(path => chosen.has(path)) ? null : conflicts.filter(path => chosen.has(path));
+}
+
+/** Files the run will copy once the user answered about the existing ones. */
+export function filesToCopy(plan: Pick<SftpTreePlan, 'files' | 'conflicts'>, overwrite: string[] | null): number {
+  return plan.files - plan.conflicts.length + (overwrite?.length ?? plan.conflicts.length);
+}
+
+/** "12 / 340 个文件 · 1.2 MB / 30 MB" for a running folder transfer; "已找到 N 个文件" while scanning. */
+export function treeProgressText(files: [number, number] | undefined, done: number, total: number | null, scanning = false): string {
+  if (scanning || !files) return files ? `正在统计… 已找到 ${files[0]} 个文件` : '正在统计…';
+  const bytes = total ? ` · ${formatSize(done)} / ${formatSize(total)}` : '';
+  return `${files[0]} / ${files[1]} 个文件${bytes}`;
+}
+
+export interface SummaryCounts { failed: number; skipped: number; chosen: number }
+/** Failures, items left out (links, special files) and existing files the user chose to keep. */
+export function summaryCounts(summary: Pick<SftpTreeSummary, 'failed' | 'skipped'>): SummaryCounts {
+  const chosen = summary.skipped.filter(item => item.reason === EXISTS_SKIPPED).length;
+  return { failed: summary.failed.length, skipped: summary.skipped.length - chosen, chosen };
+}
+
+/** The short result on a finished transfer row. */
+export function treeResultText(summary: SftpTreeSummary): string {
+  const { failed } = summaryCounts(summary);
+  if (summary.cancelled) return `已取消 · 完成 ${summary.files} / ${summary.filesTotal} 个文件`;
+  if (failed) return `${summary.files} 个完成，${failed} 个失败`;
+  return `完成 · ${summary.files} 个文件`;
+}
+
+/** Title of the result details. */
+export function summaryTitle(direction: 'up' | 'down', summary: SftpTreeSummary): string {
+  const verb = direction === 'up' ? '上传' : '下载';
+  if (summary.cancelled) return `已取消${verb}（完成 ${summary.files} / ${summary.filesTotal} 个文件）`;
+  const { failed } = summaryCounts(summary);
+  return failed ? `${verb}完成：${summary.files} 个成功，${failed} 个失败` : `${verb}完成：${summary.files} 个文件`;
+}
+
+/** Whether a sudo retry could help: some item failed for lack of permission. */
+export const hasPermissionFailure = (summary: Pick<SftpTreeSummary, 'failed'>) =>
+  summary.failed.some(item => item.reason.startsWith('权限不足'));
 
 export function transferPercent(done: number, total: number | null | undefined): number | null {
   if (!total) return total === 0 ? 100 : null;

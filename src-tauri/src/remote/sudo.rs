@@ -160,6 +160,12 @@ pub fn commit_line(auth: &Auth, temp: &str, target: &str) -> Result<String, Stri
     Ok(script_line(auth, COMMIT_SCRIPT, &[checked_path(temp)?, checked_path(target)?]))
 }
 
+/// The path is absolute (never read as an option), so no `--` is needed, which BSD chmod would
+/// take for a file name after the mode.
+pub fn chmod_line(auth: &Auth, path: &str, mode: u32) -> Result<String, String> {
+    Ok(sudo_line(auth, &format!("chmod {:o} {}", mode & 0o7777, quote(checked_path(path)?))))
+}
+
 pub fn discard_line(auth: &Auth, path: &str) -> Result<String, String> {
     Ok(sudo_line(auth, &format!("rm -f -- {}", quote(checked_path(path)?))))
 }
@@ -495,6 +501,10 @@ impl<O: Opener + Sync> Sudo<'_, O> {
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), String> {
         self.exec(rename_line(&self.auth, from, to)?, &[], 1024).await?.into_result().map(|_| ())
+    }
+
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<(), String> {
+        self.exec(chmod_line(&self.auth, path, mode)?, &[], 1024).await?.into_result().map(|_| ())
     }
 
     pub async fn remove(&self, path: &str) -> Result<(), String> {

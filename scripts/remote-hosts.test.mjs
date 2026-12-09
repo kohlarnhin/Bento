@@ -4,7 +4,8 @@ import {
   baseName, breadcrumbs, emptyHostDraft, formatMode, formatModified, formatSize, hostTarget, hostToDraft,
   importSummary, isDisconnectedError, isPermissionError, isRemoteTerminal, isSudoExpired, sudoWriteTitle,
   validateTypedPath, joinRemote, parentPath, parsePort, remoteTerminalId, termiusStats, transferPercent,
-  uploadConflicts, validateEntryName, validateHostDraft, visibleEntries,
+  validateEntryName, validateHostDraft, visibleEntries, batchName, selectionState, overwriteChoice, filesToCopy,
+  treeProgressText, summaryCounts, treeResultText, summaryTitle, hasPermissionFailure, EXISTS_SKIPPED, CONFLICT_LIST_LIMIT,
 } from '../src/lib/remoteHosts.ts';
 
 const host = (id, extra = {}) => ({ id, name: id, address: `${id}.example.com`, port: 22, username: '', auth: 'auto', ...extra });
@@ -77,7 +78,6 @@ test('Listing helpers: hidden files, names, upload conflicts and progress', () =
   for (const name of ['', '.', '..', 'a/b']) assert.ok(validateEntryName(name), name);
   assert.ok(validateEntryName('名'.repeat(90)));
   assert.equal(baseName('/Users/me/Desktop/report.pdf'), 'report.pdf');
-  assert.deepEqual(uploadConflicts(['/tmp/app.js', '/tmp/new.txt'], entries), ['app.js']);
   assert.equal(transferPercent(50, 200), 25);
   assert.equal(transferPercent(0, 0), 100);
   assert.equal(transferPercent(10, null), null);
@@ -112,4 +112,44 @@ test('The path bar takes absolute and ~ paths; permission errors offer sudo', ()
   assert.ok(isSudoExpired('sudo 模式已失效（连接已重连或已关闭 sudo 模式），请重新开启'));
   assert.equal(sudoWriteTitle('删除', 1), '以 root 身份删除？');
   assert.equal(sudoWriteTitle('上传', 3), '以 root 身份上传 3 项？');
+});
+
+test('Folder transfers: names, the existing-files choice, progress and results read plainly', () => {
+  assert.equal(batchName(['/Users/me/项目 A']), '项目 A');
+  assert.equal(batchName(['/Users/me/a.txt', '/Users/me/照片', '/x/b']), '「a.txt」等 3 项');
+  assert.equal(batchName([]), '');
+
+  const conflicts = ['site/a.css', 'site/index.html', 'notes.txt'];
+  assert.equal(selectionState(3, 3), 'all');
+  assert.equal(selectionState(3, 0), 'none');
+  assert.equal(selectionState(3, 1), 'some');
+  assert.equal(overwriteChoice(conflicts, new Set(conflicts)), null, 'all chosen = overwrite everything');
+  assert.deepEqual(overwriteChoice(conflicts, new Set(['notes.txt', 'site/a.css'])), ['site/a.css', 'notes.txt']);
+  assert.deepEqual(overwriteChoice(conflicts, new Set()), []);
+  const plan = { files: 10, conflicts };
+  assert.equal(filesToCopy(plan, null), 10);
+  assert.equal(filesToCopy(plan, []), 7);
+  assert.equal(filesToCopy(plan, ['notes.txt']), 8);
+  assert.ok(CONFLICT_LIST_LIMIT >= 100);
+
+  assert.equal(treeProgressText(undefined, 0, null, true), '正在统计…');
+  assert.equal(treeProgressText([42, 0], 0, null, true), '正在统计… 已找到 42 个文件');
+  assert.equal(treeProgressText([3, 10], 1536, 4096), '3 / 10 个文件 · 1.5 KB / 4 KB');
+  assert.equal(treeProgressText([0, 2], 0, 0), '0 / 2 个文件');
+
+  const base = { files: 8, filesTotal: 10, dirs: 3, bytes: 100, cancelled: false };
+  const summary = {
+    ...base,
+    failed: [{ path: 'a/locked', reason: '权限不足：当前用户无权执行此操作（其中 2 个文件未传输）' }],
+    skipped: [{ path: 'a/loop', reason: '指向文件夹的链接，已跳过（不跟随，避免循环）' }, { path: 'a/old.txt', reason: EXISTS_SKIPPED }],
+  };
+  assert.deepEqual(summaryCounts(summary), { failed: 1, skipped: 1, chosen: 1 });
+  assert.equal(treeResultText(summary), '8 个完成，1 个失败');
+  assert.equal(treeResultText({ ...summary, failed: [] }), '完成 · 8 个文件');
+  assert.equal(treeResultText({ ...summary, cancelled: true }), '已取消 · 完成 8 / 10 个文件');
+  assert.equal(summaryTitle('up', summary), '上传完成：8 个成功，1 个失败');
+  assert.equal(summaryTitle('down', { ...summary, failed: [] }), '下载完成：8 个文件');
+  assert.equal(summaryTitle('down', { ...summary, cancelled: true }), '已取消下载（完成 8 / 10 个文件）');
+  assert.ok(hasPermissionFailure(summary));
+  assert.ok(!hasPermissionFailure({ failed: [{ path: 'x', reason: '目标位置已有同名文件夹' }] }));
 });

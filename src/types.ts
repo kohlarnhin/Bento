@@ -377,4 +377,26 @@ export interface SftpEntry {
   permissions: number | null;
 }
 export interface SftpListing { path: string; entries: SftpEntry[] }
-export interface SftpTransferProgress { transferId: string; hostId: string; done: number; total: number | null }
+export interface SftpTransferProgress {
+  transferId: string;
+  hostId: string;
+  done: number;
+  total: number | null;
+  /** Folder transfers: files done and in all (while scanning: found so far, 0). */
+  files?: [number, number];
+  /** Folder transfers: the file being copied, or the folder being scanned. */
+  current?: string;
+  scanning?: boolean;
+}
+/** A planned folder transfer, before it runs. */
+export interface SftpTreePlan { files: number; dirs: number; bytes: number; conflicts: string[]; notices: number }
+export interface SftpProblem { path: string; reason: string }
+export interface SftpTreeSummary {
+  files: number;
+  filesTotal: number;
+  dirs: number;
+  bytes: number;
+  skipped: SftpProblem[];
+  failed: SftpProblem[];
+  cancelled: boolean;
+}

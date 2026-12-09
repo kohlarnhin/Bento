@@ -13,13 +13,15 @@ pub mod ssh_config;
 pub mod sudo;
 pub mod termius;
 pub mod text;
+pub mod tree;
 
 use hosts::{AuthMethod, HostDraft, SshHost};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Terminals of a remote host use `ssh:<host id>` where projects use their id.
@@ -349,6 +351,8 @@ pub struct RemoteState {
     /// Passwords and passphrases that worked, kept in memory for this run only.
     secrets: Mutex<HashMap<String, sftp::UsedSecrets>>,
     transfers: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Folder transfers planned and waiting for the user's choice about existing files, by transfer id.
+    plans: Mutex<HashMap<String, StoredPlan>>,
     /// Remote files with unsaved edits in the editor ("host: path"), shown when quitting.
     unsaved: Mutex<Vec<String>>,
     /// The Termius profile read for the import dialog, secrets included; dropped once imported
@@ -359,6 +363,24 @@ pub struct RemoteState {
     /// sudo passwords the user chose to remember for this run (never written to disk).
     sudo_passwords: Mutex<HashMap<String, String>>,
 }
+
+struct StoredPlan {
+    host_id: String,
+    sudo: bool,
+    target: PlanTarget,
+    plan: tree::Plan,
+    at: Instant,
+}
+
+enum PlanTarget {
+    /// Into this remote folder.
+    Upload(String),
+    /// Into this local folder.
+    Download(PathBuf),
+}
+
+/// Plans the user walked away from are dropped beyond this many.
+const MAX_PLANS: usize = 16;
 
 struct SudoGrant {
     auth: sudo::Auth,
@@ -981,6 +1003,15 @@ struct TransferProgress {
     host_id: String,
     done: u64,
     total: Option<u64>,
+    /// Folder transfers: files done and files in all (while scanning: files found so far, 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<[u64; 2]>,
+    /// Folder transfers: the file being copied, or the folder being scanned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<String>,
+    /// Still finding out what to transfer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    scanning: bool,
 }
 
 struct TransferGuard<'a> {
@@ -1006,7 +1037,9 @@ fn start_transfer<'a>(state: &'a RemoteState, id: &str) -> Result<(TransferGuard
 
 fn progress<'a>(app: &'a AppHandle, host_id: &'a str, transfer_id: &'a str) -> sftp::Progress<'a> {
     sftp::Progress::new(move |done, total| {
-        let _ = app.emit("sftp-transfer", TransferProgress { transfer_id: transfer_id.into(), host_id: host_id.into(), done, total });
+        let _ = app.emit("sftp-transfer", TransferProgress {
+            transfer_id: transfer_id.into(), host_id: host_id.into(), done, total, files: None, current: None, scanning: false,
+        });
     })
 }
 
@@ -1029,22 +1062,130 @@ pub async fn sftp_download(
     state.checked(&host_id, result).await
 }
 
+/// Reports how a folder scan is going, at most every 150 ms.
+fn scan_reporter<'a>(app: &'a AppHandle, host_id: &'a str, transfer_id: &'a str) -> impl FnMut(u64, &str) + Send + 'a {
+    let mut last: Option<Instant> = None;
+    move |found, current| {
+        if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(150)) {
+            last = Some(Instant::now());
+            let _ = app.emit("sftp-transfer", TransferProgress {
+                transfer_id: transfer_id.into(), host_id: host_id.into(), done: 0, total: None,
+                files: Some([found, 0]), current: Some(current.to_string()), scanning: true,
+            });
+        }
+    }
+}
+
+impl RemoteState {
+    fn keep_plan(&self, transfer_id: String, plan: StoredPlan) {
+        let mut plans = lock(&self.plans);
+        while plans.len() >= MAX_PLANS {
+            let Some(oldest) = plans.iter().min_by_key(|(_, plan)| plan.at).map(|(id, _)| id.clone()) else { break };
+            plans.remove(&oldest);
+        }
+        plans.insert(transfer_id, plan);
+    }
+}
+
+/// Plans uploading local files and folders into `remote_dir`: walks them and finds the files that
+/// already exist on the server. The transfer runs with [`sftp_tree_run`] once the user chose what
+/// to do with those.
 #[tauri::command]
-pub async fn sftp_upload(
-    app: AppHandle, state: State<'_, RemoteState>, host_id: String, transfer_id: String, local: String, remote_dir: String,
+pub async fn sftp_upload_prepare(
+    app: AppHandle, state: State<'_, RemoteState>, host_id: String, transfer_id: String, paths: Vec<String>, remote_dir: String,
     sudo: Option<bool>,
-) -> Result<String, String> {
-    let local = PathBuf::from(crate::expand_tilde(&local));
-    let name = local.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or("请选择要上传的文件")?;
-    let remote = sftp::join(&remote_dir, sftp::validate_name(&name)?);
+) -> Result<tree::PlanView, String> {
+    let paths: Vec<PathBuf> = paths.iter().map(|path| PathBuf::from(crate::expand_tilde(path))).collect();
+    if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
+        return Err("请选择要上传的文件或文件夹".into());
+    }
     let (session, auth) = operation(&state, &host_id, sudo).await?;
     let (_guard, cancel) = start_transfer(&state, &transfer_id)?;
-    let mut progress = progress(&app, &host_id, &transfer_id);
-    let result = match auth {
-        Some(auth) => sudo::Sudo { opener: session.as_ref(), auth }.upload(&local, &remote, &cancel, &mut progress).await,
-        None => sftp::upload(&session.sftp, &local, &remote, &cancel, &mut progress).await,
+    let scan = {
+        let (app, host, id, cancel) = (app.clone(), host_id.clone(), transfer_id.clone(), cancel.clone());
+        tokio::task::spawn_blocking(move || tree::scan_local(&paths, &cancel, &mut scan_reporter(&app, &host, &id)))
     };
-    state.checked(&host_id, result.map(|_| remote)).await
+    let mut plan = scan.await.map_err(|error| format!("读取本地文件失败：{error}"))??;
+    let checked = match &auth {
+        Some(auth) => tree::check_remote(&sudo::Sudo { opener: session.as_ref(), auth: auth.clone() }, &mut plan, &remote_dir, &cancel).await,
+        None => tree::check_remote(&tree::Plain(&session.sftp), &mut plan, &remote_dir, &cancel).await,
+    };
+    state.checked(&host_id, checked).await?;
+    let view = plan.view();
+    state.keep_plan(transfer_id, StoredPlan { host_id, sudo: auth.is_some(), target: PlanTarget::Upload(remote_dir), plan, at: Instant::now() });
+    Ok(view)
+}
+
+/// Plans downloading the remote folder `remote` into the local folder `local_dir` (as
+/// `local_dir/<folder name>`, merged into when it exists).
+#[tauri::command]
+pub async fn sftp_download_prepare(
+    app: AppHandle, state: State<'_, RemoteState>, host_id: String, transfer_id: String, remote: String, local_dir: String,
+    sudo: Option<bool>,
+) -> Result<tree::PlanView, String> {
+    let local_dir = PathBuf::from(crate::expand_tilde(&local_dir));
+    if !local_dir.is_absolute() || !local_dir.is_dir() {
+        return Err("请选择保存位置".into());
+    }
+    let name = sftp::validate_name(remote.trim_end_matches('/').rsplit('/').next().unwrap_or_default())
+        .map_err(|_| "无法下载这个文件夹".to_string())?.to_string();
+    let (session, auth) = operation(&state, &host_id, sudo).await?;
+    let (_guard, cancel) = start_transfer(&state, &transfer_id)?;
+    let mut found = scan_reporter(&app, &host_id, &transfer_id);
+    let scanned = match &auth {
+        Some(auth) => tree::scan_remote(&sudo::Sudo { opener: session.as_ref(), auth: auth.clone() }, &remote, &name, &cancel, &mut found).await,
+        None => tree::scan_remote(&tree::Plain(&session.sftp), &remote, &name, &cancel, &mut found).await,
+    };
+    drop(found);
+    let mut plan = state.checked(&host_id, scanned).await?;
+    tree::check_local(&mut plan, &local_dir, &cancel)?;
+    let view = plan.view();
+    state.keep_plan(transfer_id, StoredPlan { host_id, sudo: auth.is_some(), target: PlanTarget::Download(local_dir), plan, at: Instant::now() });
+    Ok(view)
+}
+
+/// Runs a planned folder transfer. `overwrite`: the existing files to replace (`None` = all of
+/// them); the other existing files are skipped.
+#[tauri::command]
+pub async fn sftp_tree_run(
+    app: AppHandle, state: State<'_, RemoteState>, host_id: String, transfer_id: String, overwrite: Option<Vec<String>>,
+) -> Result<tree::Summary, String> {
+    let stored = lock(&state.plans).remove(&transfer_id).filter(|plan| plan.host_id == host_id).ok_or("这次传输已失效，请重新开始")?;
+    let (session, auth) = operation(&state, &host_id, Some(stored.sudo)).await?;
+    let (_guard, cancel) = start_transfer(&state, &transfer_id)?;
+    let overwrite: Option<HashSet<String>> = overwrite.map(|chosen| chosen.into_iter().collect());
+    let report = |progress: tree::TreeProgress| {
+        let _ = app.emit("sftp-transfer", TransferProgress {
+            transfer_id: transfer_id.clone(), host_id: host_id.clone(), done: progress.bytes_done, total: Some(progress.bytes_total),
+            files: Some([progress.files_done, progress.files_total]), current: Some(progress.current), scanning: false,
+        });
+    };
+    let (plan, overwrite) = (stored.plan, overwrite.as_ref());
+    let result = match (auth, stored.target) {
+        (Some(auth), PlanTarget::Upload(dest)) => {
+            let remote = sudo::Sudo { opener: session.as_ref(), auth };
+            tree::run(&tree::UploadTo { remote: &remote, dest }, plan, overwrite, &cancel, &report).await
+        }
+        (None, PlanTarget::Upload(dest)) => {
+            let remote = tree::Plain(&session.sftp);
+            tree::run(&tree::UploadTo { remote: &remote, dest }, plan, overwrite, &cancel, &report).await
+        }
+        (Some(auth), PlanTarget::Download(dest)) => {
+            let remote = sudo::Sudo { opener: session.as_ref(), auth };
+            tree::run(&tree::DownloadTo { remote: &remote, dest }, plan, overwrite, &cancel, &report).await
+        }
+        (None, PlanTarget::Download(dest)) => {
+            let remote = tree::Plain(&session.sftp);
+            tree::run(&tree::DownloadTo { remote: &remote, dest }, plan, overwrite, &cancel, &report).await
+        }
+    };
+    state.checked(&host_id, result).await
+}
+
+/// The user closed the existing-files question without transferring.
+#[tauri::command]
+pub fn sftp_tree_discard(state: State<'_, RemoteState>, transfer_id: String) {
+    lock(&state.plans).remove(&transfer_id);
 }
 
 #[tauri::command]
@@ -1060,6 +1201,7 @@ pub fn shutdown(app: &AppHandle) {
         for cancel in lock(&state.transfers).values() {
             cancel.store(true, Ordering::Relaxed);
         }
+        lock(&state.plans).clear();
         if let Ok(mut sessions) = state.sessions.try_lock() {
             sessions.clear();
         }
