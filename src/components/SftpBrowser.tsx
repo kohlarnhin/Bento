@@ -324,6 +324,9 @@ function SummaryDialog({ transfer, summary, sudoRetry, onSudo, onClose }: {
   </Dialog>;
 }
 
+/** The folder each host's file list last showed. The panel unmounts when another host is chosen; coming back opens here, not home. */
+const lastPaths = new Map<string, string>();
+
 export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
   host: SshHost;
   active: boolean;
@@ -369,8 +372,7 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
     sudoRef.current = on;
     if (mounted.current) setSudoState(on);
   }, [hostId]);
-  // sudo mode ends with the panel.
-  useEffect(() => () => { if (sudoRef.current) void invoke('sftp_sudo_end', { hostId }).catch(() => undefined); }, [hostId]);
+  // sudo mode is tied to the connection, not the panel: switching to another host and back keeps it (sudo tabs still save as root).
 
   /** Asks to turn sudo mode on; resolves once it is on (true) or the user gave up (false). */
   const requestSudo = useCallback(() => {
@@ -434,6 +436,7 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
       const result = await invoke<SftpListing>('sftp_list', { hostId, path, sudo: sudoRef.current });
       if (!mounted.current || request !== requested.current) return null;
       setListing(result);
+      lastPaths.set(hostId, result.path);
       setSelected(previous => result.entries.some(entry => entry.path === previous) ? previous : null);
       setPhase('ready');
       return null;
@@ -459,10 +462,13 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
         setPhase('prompt');
         return;
       }
+      // Reopened on a live connection that is still in sudo mode: keep it.
+      if (result.sudo) setSudo(true);
       const home = result.home ?? '.';
-      // Back to where the user was; that folder may be gone after a reconnect, so fall back to home.
-      let error = await load(listing?.path ?? home, true);
-      if (error && !isDisconnectedError(error) && listing?.path && listing.path !== home) error = await load(home, true);
+      // Back to where the user was (also after switching hosts); that folder may be gone, so fall back to home.
+      const previous = listing?.path ?? lastPaths.get(hostId);
+      let error = await load(previous ?? home, true);
+      if (error && !isDisconnectedError(error) && previous && previous !== home) error = await load(home, true);
       if (error && mounted.current) {
         setPhase('error');
         setMessage(String(error));

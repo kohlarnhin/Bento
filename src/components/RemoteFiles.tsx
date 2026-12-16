@@ -6,6 +6,7 @@ import { isDisconnectedError, isPermissionError, isSudoExpired } from '../lib/re
 import { suggestsDownload, tabLabels } from '../lib/remoteEditor';
 import {
   cancelClose, closeDoc, getDoc, getEditorsSnapshot, openRemoteFile, reloadDoc, requestCloseDoc, saveDoc, setActiveEditor, setDocSudo, subscribeEditors,
+  type RemoteTextFile,
 } from '../lib/remoteEditors';
 import type { RemoteEditorHandle } from './RemoteEditor';
 import { SftpBrowser, type SftpControls, type SftpPhase } from './SftpBrowser';
@@ -87,9 +88,10 @@ export function RemoteFiles({ host, active }: { host: SshHost; active: boolean }
     }
   }, []);
 
-  const reload = useCallback(async (id: string) => {
+  /** Reads the file again into its tab; returns what was read, or null when it failed. */
+  const reload = useCallback(async (id: string): Promise<RemoteTextFile | null> => {
     const doc = getDoc(id);
-    if (!doc) return;
+    if (!doc) return null;
     setBusy(true);
     try {
       const file = await reloadDoc(id);
@@ -101,9 +103,11 @@ export function RemoteFiles({ host, active }: { host: SshHost; active: boolean }
         toast.success(`已重新载入「${doc.name}」`, { description: '按 ⌘Z 可以找回刚才的修改' });
       });
       setPending(null);
+      return file;
     } catch (error) {
       if (isDisconnectedError(error)) controls.current?.markDisconnected(String(error));
       toast.error(`重新载入「${doc.name}」失败`, { description: String(error) });
+      return null;
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -113,8 +117,10 @@ export function RemoteFiles({ host, active }: { host: SshHost; active: boolean }
   const editAsRoot = async (id: string) => {
     if (!(await controls.current?.requestSudo()) || !getDoc(id)) return;
     setDocSudo(id, true);
-    await reload(id);
-    if (getDoc(id)?.readonly) setDocSudo(id, false);
+    // Judge by the file just read: the tab's own readonly flag is only updated on the next frame,
+    // so checking it here saw the old 只读 and silently switched the tab back to saving without sudo.
+    const file = await reload(id);
+    if (!file || file.readonly) setDocSudo(id, false);
   };
 
   const requestClose = (id: string) => {

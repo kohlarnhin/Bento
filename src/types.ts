@@ -366,7 +366,7 @@ export type SftpPrompt =
   | { kind: 'hostKeyChanged'; host: string; keyType: string; fingerprint: string; records: HostKeyRecord[]; userFile: string; canTrust: boolean; note: string | null }
   | { kind: 'password'; message: string | null }
   | { kind: 'passphrase'; keyPath: string; message: string | null };
-export interface SftpConnectResponse { home: string | null; prompt: SftpPrompt | null }
+export interface SftpConnectResponse { home: string | null; prompt: SftpPrompt | null; sudo?: boolean }
 export interface SftpEntry {
   name: string;
   path: string;

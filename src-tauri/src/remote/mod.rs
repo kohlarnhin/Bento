@@ -762,6 +762,8 @@ pub async fn remote_termius_import(
 pub struct ConnectResponse {
     home: Option<String>,
     prompt: Option<sftp::Prompt>,
+    /// sudo mode is still on for this connection (the file view was reopened on a live session).
+    sudo: bool,
 }
 
 #[tauri::command]
@@ -772,7 +774,8 @@ pub async fn sftp_connect(
     let gate = lock(&state.connecting).entry(host_id.clone()).or_default().clone();
     let _gate = gate.lock().await;
     if let Ok(session) = state.session(&host_id).await {
-        return Ok(ConnectResponse { home: Some(session.home.clone()), prompt: None });
+        let sudo = state.sudo_auth(&host_id, &session).is_ok();
+        return Ok(ConnectResponse { home: Some(session.home.clone()), prompt: None, sudo });
     }
     let cached = lock(&state.secrets).get(&host_id).cloned().unwrap_or_default();
     let typed = password.is_some() || passphrase.is_some();
@@ -811,14 +814,14 @@ pub async fn sftp_connect(
             if let Some(previous) = state.sessions.lock().await.insert(host_id, Arc::new(session)) {
                 previous.close().await;
             }
-            Ok(ConnectResponse { home: Some(home), prompt: None })
+            Ok(ConnectResponse { home: Some(home), prompt: None, sudo: false })
         }
         sftp::Outcome::Prompt(prompt) => {
             if !typed && matches!(prompt, sftp::Prompt::Password { .. } | sftp::Prompt::Passphrase { .. }) {
                 // A remembered secret stopped working; ask again.
                 state.forget(&host_id);
             }
-            Ok(ConnectResponse { home: None, prompt: Some(prompt) })
+            Ok(ConnectResponse { home: None, prompt: Some(prompt), sudo: false })
         }
     }
 }
