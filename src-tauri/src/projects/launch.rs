@@ -425,6 +425,9 @@ fn adapter(words: &[Word], start: usize, package: Option<&Value>) -> (Adapter, u
         }
         "astro" if server(&["dev", "preview"]) => Adapter::named("Astro", Syntax::Long),
         "ng" if word(0) == "serve" => Adapter::named("Angular", Syntax::Long),
+        // Metro ignores PORT; only the flag moves it off 8081.
+        "expo" if server(&["start"]) => Adapter::named("Expo", Syntax::Long),
+        "react-native" if word(0) == "start" => Adapter::named("React Native", Syntax::Long),
         "remix" if word(0) == "dev" => Adapter::named("Remix (经典编译器)", Syntax::Env),
         "remix" if matches!(word(0), "vite:dev" | "vite:preview") => {
             Adapter::named("Remix (Vite)", Syntax::Long)
@@ -1156,6 +1159,8 @@ before-dev-command = "npm run dev"
             for (script, args, name) in [
                 ("vite", " --port 5201 --strictPort", "Vite"),
                 ("next dev", " -p 5201", "Next.js"),
+                ("expo start -c", " --port 5201", "Expo"),
+                ("react-native start", " --port 5201", "React Native"),
                 ("node app.mjs", "", "Node"),
             ] {
                 fixture.package(script);
@@ -1188,6 +1193,7 @@ before-dev-command = "npm run dev"
                 "next dev -p 5201 --hostname=127.0.0.1",
             ),
             ("next start -p=5200", "next start -p 5201"),
+            ("expo start --port 8081 -c", "expo start --port 5201 -c"),
             (
                 "uvicorn app:app --port \"$PORT\" --host 0.0.0.0",
                 "uvicorn app:app --port 5201 --host 0.0.0.0",
