@@ -57,6 +57,29 @@ pub fn host(id: &str) -> Result<SshHost, String> {
     hosts::get(&crate::open_project_db()?, id)
 }
 
+/// Keeps a key passphrase the person typed (on a terminal or in the file view) for `host_id`,
+/// once it is checked to unlock the host's key file. Every host using the same key file gets it,
+/// so hosts imported with one shared key ask only once. False when the host has no encrypted key
+/// of its own or the passphrase does not unlock it.
+pub fn remember_key_passphrase(host_id: &str, passphrase: &str) -> Result<bool, String> {
+    let conn = crate::open_project_db()?;
+    let host = hosts::get(&conn, host_id)?;
+    let home = home_text();
+    let key_of = |host: &SshHost| (host.auth == AuthMethod::Key)
+        .then(|| host.key_path.as_deref().filter(|key| !key.is_empty()).map(|key| ssh_args::expand_home(key, home.as_deref())))
+        .flatten();
+    let Some(key) = key_of(&host) else { return Ok(false) };
+    if !sftp::passphrase_unlocks(std::path::Path::new(&key), passphrase) {
+        return Ok(false);
+    }
+    let changes: Vec<(String, Option<String>)> = hosts::list(&conn)?.iter()
+        .filter(|other| other.id == host.id || key_of(other).as_deref() == Some(key.as_str()))
+        .map(|other| (termius::passphrase_account(&other.id), Some(passphrase.to_string())))
+        .collect();
+    vault::update(&changes)?;
+    Ok(true)
+}
+
 /// The directory and the program for a remote host's terminal. `trust` is a pending "trust the
 /// new host key and reconnect" for this start (see host_key.rs).
 pub fn terminal_launch(project_id: &str, trust: Option<&host_key::Trust>) -> Option<Result<(PathBuf, portable_pty::CommandBuilder), String>> {
@@ -76,7 +99,9 @@ pub fn terminal_launch(project_id: &str, trust: Option<&host_key::Trust>) -> Opt
         // Deciding needs no secret data (no keychain prompt); the secret itself is fetched only
         // if ssh actually asks for it.
         let askpass = trust.is_none_or(host_key::Trust::allows_askpass);
-        let channel = (askpass && vault::may_have(&host.id)).then(|| vault::askpass_channel(&host.id)).flatten();
+        // A host with its own key file always gets the helper, so a passphrase typed on the
+        // terminal can be checked and kept even when none is saved yet.
+        let channel = (askpass && (key.is_some() || vault::may_have(&host.id))).then(|| vault::askpass_channel(&host.id)).flatten();
         let channel = channel.as_ref().map(|(socket, token)| (socket.as_path(), token.clone()));
         for (name, value) in askpass::environment(&host.id, &host.address, key.as_deref(), channel) {
             command.env(name, value);
@@ -331,7 +356,10 @@ pub mod vault {
                     "passphrase" => passphrase(host),
                     _ => None,
                 });
-                askpass::channel::Server::start(&dir, lookup).map_err(|err| eprintln!("[askpass] {err}")).ok()
+                let remember: askpass::channel::Remember = Arc::new(|host: &str, passphrase: &str| {
+                    super::remember_key_passphrase(host, passphrase).map_err(|err| eprintln!("[askpass] {err}")).unwrap_or(false)
+                });
+                askpass::channel::Server::start(&dir, lookup, remember).map_err(|err| eprintln!("[askpass] {err}")).ok()
             }).as_ref()?;
             let token = server.grant(host_id).map_err(|err| eprintln!("[askpass] {err}")).ok()?;
             Some((server.path().to_path_buf(), token))
@@ -779,6 +807,7 @@ pub async fn sftp_connect(
     }
     let cached = lock(&state.secrets).get(&host_id).cloned().unwrap_or_default();
     let typed = password.is_some() || passphrase.is_some();
+    let typed_passphrase = passphrase.clone();
     // Secrets saved in the keychain (by a Termius import) come after typed and remembered ones.
     let (need_password, need_passphrase) = (password.is_none() && cached.password.is_none(), passphrase.is_none() && cached.passphrase.is_none());
     let (host, saved_password, saved_passphrase) = tauri::async_runtime::spawn_blocking({
@@ -809,6 +838,15 @@ pub async fn sftp_connect(
     match sftp::connect(request).await? {
         sftp::Outcome::Connected(session) => {
             lock(&state.secrets).insert(host_id.clone(), session.secrets.clone());
+            if let Some(passphrase) = typed_passphrase {
+                // The typed passphrase worked: keep it so later runs (and the terminal) fill it in.
+                let id = host_id.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(err) = remember_key_passphrase(&id, &passphrase) {
+                        eprintln!("[keychain] {err}");
+                    }
+                });
+            }
             let home = session.home.clone();
             lock(&state.sudo).remove(&host_id);
             if let Some(previous) = state.sessions.lock().await.insert(host_id, Arc::new(session)) {

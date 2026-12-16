@@ -218,6 +218,12 @@ fn connect_message(error: &russh::Error, target: &str) -> String {
     }
 }
 
+/// Whether `passphrase` unlocks the encrypted key at `path` (false for a key with no passphrase).
+pub fn passphrase_unlocks(path: &Path, passphrase: &str) -> bool {
+    matches!(keys::load_secret_key(path, None), Err(keys::Error::KeyIsEncrypted))
+        && keys::load_secret_key(path, Some(passphrase)).is_ok()
+}
+
 enum KeyLoad {
     Loaded(PrivateKey),
     NeedsPassphrase,

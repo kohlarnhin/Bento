@@ -94,6 +94,7 @@ function PromptDialog({ host, prompt, onSubmit, onCancel }: {
         <DialogDescription>{prompt.kind === 'hostKey'
           ? '请核对服务器的主机指纹。确认后会记入 ~/.ssh/known_hosts，ssh 命令也会认可它。'
           : prompt.kind === 'password' ? `${hostTarget(host)} 的密码只在本次运行期间记住，不会写入磁盘。`
+          : host.auth === 'key' ? `私钥 ${prompt.keyPath} 已加密。验证通过后密码短语会保存到钥匙串，下次连接自动填写。`
           : `私钥 ${prompt.keyPath} 已加密。密码短语只在本次运行期间记住。`}</DialogDescription>
       </DialogHeader>
       <form className="space-y-4" onKeyDown={preventImeSubmit} onSubmit={event => {

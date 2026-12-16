@@ -86,6 +86,9 @@ pub fn is_host_key_question(prompt: &str) -> bool {
         || (lower.contains("host key") && (lower.contains("yes/no") || lower.contains("accept")))
 }
 
+/// Shown after a typed key passphrase was checked and saved.
+pub const REMEMBERED_NOTICE: &str = "Bento：私钥密码短语已验证并保存到钥匙串，下次连接会自动填写。";
+
 /// Shown under a declined host key question.
 pub const HOST_KEY_NOTICE: &str = "Bento：主机指纹请在终端上方的提示条中核对，这里不会自动回答。";
 
@@ -138,6 +141,9 @@ pub mod channel {
 
     /// Looks up a host's saved secret: `(host id, "password" | "passphrase")`.
     pub type Lookup = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+    /// Keeps a key passphrase typed on a host's terminal: `(host id, passphrase)`, true when it
+    /// unlocked the host's key and was saved.
+    pub type Remember = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
     struct Grant {
         host: String,
@@ -197,7 +203,7 @@ pub mod channel {
     impl Server {
         /// Listens on `<dir>/<pid>.sock` and answers each helper on its own thread, since a
         /// lookup may wait for the person to answer a keychain prompt.
-        pub fn start(dir: &Path, lookup: Lookup) -> std::io::Result<Server> {
+        pub fn start(dir: &Path, lookup: Lookup, remember: Remember) -> std::io::Result<Server> {
             private_dir(dir)?;
             let path = dir.join(format!("{}.sock", std::process::id()));
             let _ = std::fs::remove_file(&path);
@@ -207,9 +213,9 @@ pub mod channel {
             let served = grants.clone();
             std::thread::Builder::new().name("bento-askpass".into()).spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    let (grants, lookup) = (served.clone(), lookup.clone());
+                    let (grants, lookup, remember) = (served.clone(), lookup.clone(), remember.clone());
                     let _ = std::thread::Builder::new().name("bento-askpass-answer".into())
-                        .spawn(move || answer(stream, &grants, &lookup));
+                        .spawn(move || answer(stream, &grants, &lookup, &remember));
                 }
             })?;
             Ok(Server { path, grants, counter: Mutex::new(0) })
@@ -240,17 +246,36 @@ pub mod channel {
         }
     }
 
-    fn answer(stream: UnixStream, grants: &Mutex<HashMap<String, Grant>>, lookup: &Lookup) {
+    fn answer(stream: UnixStream, grants: &Mutex<HashMap<String, Grant>>, lookup: &Lookup, remember: &Remember) {
         if !same_user(&stream) {
             return;
         }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let mut line = String::new();
-        if BufReader::new((&stream).take(512)).read_line(&mut line).is_err() {
+        if BufReader::new((&stream).take(4096)).read_line(&mut line).is_err() {
             return;
         }
-        let mut parts = line.trim_end().splitn(2, ' ');
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        let mut parts = line.splitn(3, ' ');
         let (token, kind) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if kind == REMEMBER_PASSPHRASE {
+            // A passphrase typed on the terminal: kept only if it unlocks the host's key (checked
+            // by `remember`), and at most once per token. A wrong one typed first does not use
+            // the token up, so the right one typed after it is still kept.
+            let secret = parts.next().unwrap_or("");
+            let host = lock(grants).get(token)
+                .filter(|grant| !secret.is_empty() && !grant.used.iter().any(|used| used == REMEMBER_PASSPHRASE))
+                .map(|grant| grant.host.clone());
+            let saved = host.is_some_and(|host| remember(&host, secret));
+            if saved {
+                if let Some(grant) = lock(grants).get_mut(token) {
+                    grant.used.push(REMEMBER_PASSPHRASE.to_string());
+                }
+            }
+            let mut stream = stream;
+            let _ = stream.write_all(if saved { b"+\n" } else { b"-\n" });
+            return;
+        }
         // Each token is worth one password and one passphrase answer.
         let host = if matches!(kind, "password" | "passphrase") {
             let mut grants = lock(grants);
@@ -270,6 +295,26 @@ pub mod channel {
         let _ = stream.write_all(reply.as_bytes());
     }
 
+    /// The request that hands Bento a passphrase typed on the terminal.
+    pub const REMEMBER_PASSPHRASE: &str = "remember-passphrase";
+
+    /// The helper side: gives Bento the passphrase typed on the terminal to keep; true when saved.
+    pub fn remember(socket: &Path, token: &str, secret: &str) -> bool {
+        if secret.is_empty() || secret.contains('\n') {
+            return false;
+        }
+        let Ok(mut stream) = UnixStream::connect(socket) else { return false };
+        // Saving may wait on a keychain prompt.
+        if stream.set_read_timeout(Some(Duration::from_secs(120))).is_err() {
+            return false;
+        }
+        if stream.write_all(format!("{token} {REMEMBER_PASSPHRASE} {secret}\n").as_bytes()).is_err() {
+            return false;
+        }
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).is_ok() && reply.starts_with('+')
+    }
+
     /// The helper side: one request, one answer. Waits up to five minutes, since Bento may be
     /// showing a keychain prompt.
     pub fn fetch(socket: &Path, token: &str, kind: &str) -> Option<String> {
@@ -287,6 +332,14 @@ pub mod channel {
 pub mod channel {
     use std::path::Path;
     pub fn fetch(_socket: &Path, _token: &str, _kind: &str) -> Option<String> { None }
+    pub fn remember(_socket: &Path, _token: &str, _secret: &str) -> bool { false }
+}
+
+/// The helper side: keeps a passphrase the person typed for the host's own key, so the next
+/// connection does not ask again. Bento checks it against the key file before saving.
+pub fn remember_from_env(secret: &str) -> bool {
+    let (Some(socket), Ok(token)) = (std::env::var_os(ENV_SOCKET), std::env::var(ENV_TOKEN)) else { return false };
+    channel::remember(Path::new(&socket), &token, secret)
 }
 
 /// Marks that the saved secret was handed to this ssh process once; true the first time.
@@ -397,9 +450,19 @@ pub fn run(lookup: impl Fn(&str, Question) -> Option<String>) -> Option<i32> {
         Question::Password | Question::Passphrase => {
             let kind = if question == Question::Password { "password" } else { "passphrase" };
             let saved = if first_use(kind) { lookup(&host, question) } else { None };
-            match saved.or_else(|| tty::ask(&prompt, false)) {
+            match saved {
                 Some(secret) => answer(&secret),
-                None => 1,
+                None => match tty::ask(&prompt, false) {
+                    Some(secret) => {
+                        // A typed passphrase for the host's key (none saved, or the saved one
+                        // was wrong) is kept so the next connection fills it in.
+                        if kind == "passphrase" && remember_from_env(&secret) {
+                            tty::say(REMEMBERED_NOTICE);
+                        }
+                        answer(&secret)
+                    }
+                    None => 1,
+                },
             }
         }
         Question::Ask { echo } => match tty::ask(&prompt, echo) {
@@ -464,7 +527,7 @@ This key is not known by any other names\nAre you sure you want to continue conn
                 ("h1", "passphrase") => Some("pp".to_string()),
                 _ => None,
             }
-        })).unwrap();
+        }), Arc::new(|host: &str, secret: &str| host == "h1" && secret == "right pass")).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         let token = server.grant("h1").unwrap();
@@ -478,6 +541,12 @@ This key is not known by any other names\nAre you sure you want to continue conn
         let other = server.grant("h2").unwrap();
         assert_eq!(channel::fetch(&socket, &other, "password"), None);
         assert_eq!(lookups.load(Ordering::SeqCst), 3, "forged tokens and used kinds never reach the vault");
+        let typed = server.grant("h1").unwrap();
+        assert!(!channel::remember(&socket, &typed, "wrong"), "a passphrase that does not unlock the key is not kept");
+        assert!(channel::remember(&socket, &typed, "right pass"), "the right one typed after a wrong one is kept");
+        assert!(!channel::remember(&socket, &typed, "right pass"), "once per token");
+        assert!(!channel::remember(&socket, "forged", "right pass"));
+        assert!(!channel::remember(&socket, &other, "right pass"), "only for the token's own host");
         drop(server);
         assert!(!socket.exists());
         let _ = std::fs::remove_dir_all(&dir);
