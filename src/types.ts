@@ -158,7 +158,7 @@ export interface LogEntry {
   timestamp: number;
 }
 
-export type ProjectView = 'overview' | 'terminal' | 'git';
+export type ProjectView = 'overview' | 'files' | 'terminal' | 'git';
 
 export interface ProjectSelection {
   projectId: string;

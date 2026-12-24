@@ -33,7 +33,7 @@ interface Props {
   slots: number[];
   terminals: Record<string, TerminalStatus>;
   maxTerminals: number;
-  onSelectView: (view: 'overview' | 'git') => void;
+  onSelectView: (view: 'overview' | 'files' | 'git') => void;
   onSelectTerminal: (slot: number) => void;
   onNewTerminal: () => Promise<void>;
   onOpenAgent: OpenAgent;
@@ -135,6 +135,7 @@ export function ProjectTabs({ projectId, view, activeSlot, slots, terminals, max
   const agentCounts: Partial<Record<TerminalAgentKind, number>> = {};
   const tabs = [
     { value: 'overview', label: <TabLabel label="概览" /> },
+    { value: 'files', label: <TabLabel label="文件" /> },
     ...(slots.length === 0 ? [{ value: 'new-terminal', label: <TabLabel label="终端" /> }] : []),
     ...slots.map((slot, index) => {
       const status = terminals[terminalKey(projectId, slot)];
@@ -164,7 +165,7 @@ export function ProjectTabs({ projectId, view, activeSlot, slots, terminals, max
     <div className="workspace-tab-controls">
       <SegmentedControl className="h1-workspace-tabs" label="项目视图" options={tabs}
         value={terminalView ? `terminal:${activeSlot}` : view} onChange={next => {
-          if (next === 'overview' || next === 'git') onSelectView(next);
+          if (next === 'overview' || next === 'files' || next === 'git') onSelectView(next);
           else if (next === 'new-terminal') create();
           else onSelectTerminal(Number(next.slice('terminal:'.length)));
         }} />

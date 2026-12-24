@@ -13,6 +13,7 @@ import { formatDroppedPaths, recoverShiftedImeInput, trackBareShift, transformTy
 import { DEFAULT_TERMINAL_FONT_SIZE, TERMINAL_FALLBACK_FONT_FAMILY, TERMINAL_FONT_FAMILY, TERMINAL_LINE_HEIGHT, TERMINAL_THEME } from './terminalAppearance';
 import { createTitlePublisher, projectTerminalSlots } from './terminalUsability';
 import { findImagePaths, hideImageTip, isImagePath, linkPath, requestImagePreview, showImageTip } from './imageArtifacts';
+import { dropPoint } from './dropPosition';
 
 type TerminalClosed = Pick<TerminalSessionInfo, 'projectId' | 'slot' | 'sessionId'>;
 export interface TerminalStatus extends Partial<TerminalSessionInfo> {
@@ -508,7 +509,7 @@ function handleTerminalKey(entry: Entry, event: KeyboardEvent): boolean {
   return true;
 }
 
-/** Tauri reports window-wide physical coordinates, including drops on the sidebar. */
+/** Tauri reports window-wide coordinates, including drops on the sidebar; dropPoint makes them CSS pixels. */
 export function handleTerminalDragDrop(event: DragDropEvent) {
   let target: Entry | undefined;
   registry.entries.forEach((entry) => {
@@ -517,8 +518,7 @@ export function handleTerminalDragDrop(event: DragDropEvent) {
     delete pane.dataset.fileDrag;
     if (event.type === 'leave' || pane.closest('[inert]') || !visible(entry)) return;
     const rect = pane.querySelector('[data-terminal-area]')!.getBoundingClientRect();
-    const x = event.position.x / window.devicePixelRatio;
-    const y = event.position.y / window.devicePixelRatio;
+    const { x, y } = dropPoint(event.position);
     if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) target = entry;
   });
   if (!target) return;

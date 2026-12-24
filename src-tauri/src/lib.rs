@@ -31,6 +31,7 @@ mod sidebar;
 mod autostart;
 mod traffic_lights;
 mod artifacts;
+mod project_files;
 mod remote;
 use lifecycle::ProcessMap;
 use projects::{PortConflictCheck, ProjectDraft, ProjectDirInspection};
@@ -865,6 +866,9 @@ pub fn run() {
         remote::sftp_download_prepare,
         remote::sftp_tree_run,
         remote::sftp_tree_discard,
+        project_files::project_files_list,
+        project_files::project_deploy_get,
+        project_files::project_deploy_set,
         remote::sftp_cancel,
         remote::sftp_sudo_begin,
         remote::sftp_sudo_end,

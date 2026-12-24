@@ -40,7 +40,7 @@ test('A newly selected terminal starts on the terminal surface before xterm is r
   const first = readyProjectView('terminal', undefined, false, false);
   assert.equal(first, 'terminal');
   assert.equal(readyProjectView('terminal', first, false, false), 'terminal');
-  assert.deepEqual(projectViewOpacities({ overview: 0, git: 0, terminal: 1 }), { overview: 0, git: 0, terminal: 1 });
+  assert.deepEqual(projectViewOpacities({ overview: 0, git: 0, files: 0, terminal: 1 }), { overview: 0, git: 0, files: 0, terminal: 1 });
 });
 
 const initialView = name => Object.fromEntries(projectViewOrder.map(view => [view, Number(view === name)]));
@@ -56,10 +56,11 @@ test('A late frame limits the visual step without changing the regular 200 ms bl
 
 function verifyComposition(mix) {
   const alpha = projectViewOpacities(mix);
-  near(alpha.overview * (1 - alpha.git) * (1 - alpha.terminal), mix.overview);
-  near(alpha.git * (1 - alpha.terminal), mix.git);
+  near(alpha.overview * (1 - alpha.git) * (1 - alpha.files) * (1 - alpha.terminal), mix.overview);
+  near(alpha.git * (1 - alpha.files) * (1 - alpha.terminal), mix.git);
+  near(alpha.files * (1 - alpha.terminal), mix.files);
   near(alpha.terminal, mix.terminal);
-  near((1 - alpha.overview) * (1 - alpha.git) * (1 - alpha.terminal), 0);
+  near((1 - alpha.overview) * (1 - alpha.git) * (1 - alpha.files) * (1 - alpha.terminal), 0);
 }
 
 test('Every pair of workspace views blends opaque surfaces with no exposed backing frame', () => {

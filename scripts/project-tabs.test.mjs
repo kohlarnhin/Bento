@@ -38,24 +38,24 @@ test('project view segments', async t => {
     })));
   }
 
-  await t.test('offers a single terminal segment beside Overview and Git when empty', () => {
+  await t.test('offers a single terminal segment beside Overview, Files and Git when empty', () => {
     const overview = render('overview', []);
     assert.match(overview, /role="radiogroup" aria-label="项目视图"/);
-    assert.deepEqual(radios(overview), [radio('概览', true), radio('终端'), radio('Git')]);
-    assert.deepEqual(radios(render('git', [])), [radio('概览'), radio('终端'), radio('Git', true)]);
+    assert.deepEqual(radios(overview), [radio('概览', true), radio('文件'), radio('终端'), radio('Git')]);
+    assert.deepEqual(radios(render('git', [])), [radio('概览'), radio('文件'), radio('终端'), radio('Git', true)]);
     assert.doesNotMatch(overview, /data-terminal-tab-close/);
   });
 
   await t.test('replaces the empty segment with the first terminal and its controls', () => {
     const terminal = render('terminal', [1]);
-    assert.deepEqual(radios(terminal), [radio('概览'), radio('终端 1', true), radio('Git')]);
+    assert.deepEqual(radios(terminal), [radio('概览'), radio('文件'), radio('终端 1', true), radio('Git')]);
     assert.match(terminal, /aria-keyshortcuts="Meta\+T"[^>]*data-terminal-tab-add/);
     assert.match(terminal, /aria-label="关闭终端 1"/);
   });
 
   await t.test('preserves existing terminal order, names, and selection', () => {
     const terminal = render('terminal', [2, 1], 1);
-    assert.deepEqual(radios(terminal), [radio('概览'), radio('终端 1'), radio('终端 2', true), radio('Git')]);
+    assert.deepEqual(radios(terminal), [radio('概览'), radio('文件'), radio('终端 1'), radio('终端 2', true), radio('Git')]);
     assert.match(terminal, /aria-label="关闭终端 1" data-terminal-tab-close="2"/);
     assert.match(terminal, /aria-label="关闭终端 2" data-terminal-tab-close="1"/);
   });

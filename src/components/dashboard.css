@@ -247,7 +247,7 @@
 .dash-inspect { position: relative; min-width: 0; }
 .dash-inspect summary { list-style: none; }
 .dash-inspect[open] { z-index: 3; }
-.dash-service-row summary {
+.dash-service-main {
   display: flex;
   min-height: 40px;
   min-width: 0;
@@ -255,7 +255,6 @@
   gap: 12px;
   border-radius: 7px;
 }
-.dash-service-row summary:hover strong { text-decoration: underline; text-decoration-color: var(--h1-label); text-underline-offset: 3px; }
 
 .dash-service-icon {
   display: grid;
@@ -269,14 +268,6 @@
 .dash-service-label { display: flex; min-width: 0; align-items: baseline; gap: 10px; }
 .dash-service-row strong { font-weight: 500; font-size: 13.5px; line-height: 18px; }
 .dash-service-row small { max-width: 42%; font-size: 12px; color: var(--h1-label); }
-.dash-service-details {
-  display: grid;
-  gap: 6px;
-  padding: 0 0 8px 28px;
-  min-width: 0;
-  font-size: 11.5px;
-  overflow-wrap: anywhere;
-}
 
 .dash-service-address {
   display: flex;
@@ -309,8 +300,6 @@
   overflow-wrap: anywhere;
 }
 
-.dash-detail-line { display: flex; flex-wrap: wrap; gap: 6px 12px; }
-.dash-detail-line code { overflow-wrap: anywhere; }
 .dash-spark { width: 100%; height: 26px; color: hsl(var(--muted-foreground)); }
 
 .dash-facts {
@@ -502,9 +491,45 @@
   .h1-group.dash-card { --dash-card-inset: 12px; }
   .dash-resource-values { --dash-resource-gap: 12px; font-size: 12px; }
   .dash-resource-values b { margin-inline-start: 3px; }
-  .dash-service-row summary { gap: 6px; }
+  .dash-service-main { gap: 6px; }
   .dash-service-row small { display: none; }
   .dash-service-address { gap: 8px; }
   .dash-quick-list { --dash-quick-list-inset: 4px; }
   .dash-quick-list button { gap: 8px; }
 }
+
+/* 文件 view: the project tree and its upload target. */
+.project-files { display: flex; min-height: 100%; flex-direction: column; gap: 10px; }
+.project-files-toolbar { display: flex; align-items: center; gap: 8px; }
+.project-files-target {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 72%;
+  align-items: center;
+  gap: 6px;
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+.project-files-target:hover { background: var(--h1-hover); }
+.h1-group.project-files-list { display: flex; flex-direction: column; padding: 4px; }
+.project-files-row {
+  display: grid;
+  grid-template-columns: 14px 15px minmax(0, 1fr) auto 92px;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding-inline-end: 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  outline: none;
+  cursor: default;
+}
+.project-files-row:hover { background: var(--h1-hover); }
+.project-files-row[data-selected] { background: color-mix(in srgb, hsl(var(--primary)) 11%, transparent); }
+.project-files-row:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in srgb, hsl(var(--primary)) 45%, transparent); }
+.project-files-chevron { width: 14px; height: 14px; color: var(--h1-label); transition: transform .12s ease; }
+.project-files-icon { width: 15px; height: 15px; color: var(--h1-label); }
+.project-files-icon[data-kind="dir"] { color: hsl(var(--primary)); }
+.project-files-meta { color: var(--h1-label); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.project-files-empty { padding: 28px 12px; color: var(--h1-label); font-size: 13px; text-align: center; }

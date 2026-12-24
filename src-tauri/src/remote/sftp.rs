@@ -220,8 +220,17 @@ fn connect_message(error: &russh::Error, target: &str) -> String {
 
 /// Whether `passphrase` unlocks the encrypted key at `path` (false for a key with no passphrase).
 pub fn passphrase_unlocks(path: &Path, passphrase: &str) -> bool {
-    matches!(keys::load_secret_key(path, None), Err(keys::Error::KeyIsEncrypted))
-        && keys::load_secret_key(path, Some(passphrase)).is_ok()
+    encrypted(path, &keys::load_secret_key(path, None)) && keys::load_secret_key(path, Some(passphrase)).is_ok()
+}
+
+/// Whether loading without a passphrase failed because the key is encrypted. russh reports a
+/// PKCS#8 key (`BEGIN ENCRYPTED PRIVATE KEY`) as a DER error rather than `KeyIsEncrypted`.
+fn encrypted<T>(path: &Path, plain: &Result<T, keys::Error>) -> bool {
+    match plain {
+        Err(keys::Error::KeyIsEncrypted) => true,
+        Err(keys::Error::IO(_)) | Ok(_) => false,
+        Err(_) => std::fs::read_to_string(path).is_ok_and(|text| text.contains("BEGIN ENCRYPTED PRIVATE KEY")),
+    }
 }
 
 enum KeyLoad {
@@ -232,9 +241,11 @@ enum KeyLoad {
 }
 
 fn load_key(path: &Path, passphrase: Option<&str>) -> KeyLoad {
-    match keys::load_secret_key(path, None) {
+    let plain = keys::load_secret_key(path, None);
+    let locked = encrypted(path, &plain);
+    match plain {
         Ok(key) => KeyLoad::Loaded(key),
-        Err(keys::Error::KeyIsEncrypted) => match passphrase {
+        Err(_) if locked => match passphrase {
             None => KeyLoad::NeedsPassphrase,
             Some(passphrase) => match keys::load_secret_key(path, Some(passphrase)) {
                 Ok(key) => KeyLoad::Loaded(key),

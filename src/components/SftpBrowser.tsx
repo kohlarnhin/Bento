@@ -27,6 +27,7 @@ import { Switch } from './ui/switch';
 import { ActionTooltip } from './ui/tooltip';
 import { SidebarMenu } from './SidebarMenu';
 import { MotionPresence } from './ui/motion-presence';
+import { dropPoint } from '../lib/dropPosition';
 
 const HIDDEN_KEY = 'bento.sftp.showHidden';
 
@@ -81,7 +82,7 @@ const preventImeSubmit = (event: React.KeyboardEvent) => {
   if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
 };
 
-function PromptDialog({ host, prompt, onSubmit, onCancel }: {
+export function PromptDialog({ host, prompt, onSubmit, onCancel }: {
   host: SshHost; prompt: Exclude<SftpPrompt, { kind: 'hostKeyChanged' }>; onSubmit: (value: string) => void; onCancel: () => void;
 }) {
   const [value, setValue] = useState('');
@@ -162,7 +163,7 @@ function EditDialog({ edit, onClose, onConfirm }: { edit: Edit; onClose: () => v
 }
 
 /** Turning on sudo mode: a warning first, then the sudo password when the server needs one. */
-function SudoDialog({ host, ask, onConfirm, onPassword, onCancel }: {
+export function SudoDialog({ host, ask, onConfirm, onPassword, onCancel }: {
   host: SshHost; ask: SudoAsk; onConfirm: () => Promise<void>; onPassword: (password: string, remember: boolean) => Promise<void>; onCancel: () => void;
 }) {
   const [password, setPassword] = useState('');
@@ -741,8 +742,7 @@ export function SftpBrowser({ host, active, onOpenFile, controls, onPhase }: {
       const area = list.current?.getBoundingClientRect();
       const { active: visible, ready: usable } = dropState.current;
       if (!area || !visible || !usable || payload.type === 'leave') { setDropping(false); return; }
-      const x = payload.position.x / window.devicePixelRatio;
-      const y = payload.position.y / window.devicePixelRatio;
+      const { x, y } = dropPoint(payload.position);
       const inside = x >= area.left && x < area.right && y >= area.top && y < area.bottom;
       if (payload.type === 'drop') {
         setDropping(false);

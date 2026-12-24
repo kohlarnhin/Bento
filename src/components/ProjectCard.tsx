@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import gsap from 'gsap';
 import { invoke } from '@tauri-apps/api/core';
-import { ArrowUpRight, CodeXml, Copy, Folder, GitBranch, Globe2, Maximize2, Minimize2, Pencil, Play, Square, SquareTerminal } from 'lucide-react';
+import { ArrowUpRight, CodeXml, Copy, Folder, GitBranch, Globe2, Maximize2, Minimize2, Pencil, Play, Server, Square, SquareTerminal } from 'lucide-react';
 import type {
   DashboardConflict, DashboardCpuPoint, DashboardGit, DashboardHealth, DashboardRun, DashboardServiceSample, DashboardUsage,
   PortConflict, ProjectConfig, ProjectRuntimeStatus, ProjectStatus, ProjectView, Service, Snippet, SnippetChange,
@@ -19,6 +19,7 @@ import { useProjectViewMotion } from '../hooks/useProjectViewMotion';
 import { DashboardGitCard, DashboardOutput } from './DashboardPanels';
 import { OpenServiceButton, ProjectWebMenu } from './ProjectServices';
 import { ProjectTabs } from './ProjectTabs';
+import { deployLabel, ProjectFiles, useProjectDeploy, type ProjectDeployState } from './ProjectFiles';
 import { TerminalWorkspace, type TerminalWorkspaceControls } from './TerminalWorkspace';
 import { StatusDot } from './StatusDot';
 import Button from './ui/button';
@@ -47,7 +48,7 @@ interface ProjectCardProps {
   terminalControls: RefObject<TerminalWorkspaceControls>;
   onFocusedTerminal: (projectId: string, slot: number, left: number, right?: number) => void;
   onJumpToAttention: () => void;
-  onSelectView: (view: 'overview' | 'git') => void;
+  onSelectView: (view: 'overview' | 'files' | 'git') => void;
   onSelectTerminal: (slot: number) => void;
   status: ProjectStatus;
   runtime?: ProjectRuntimeStatus;
@@ -82,11 +83,10 @@ function healthText(health: DashboardHealth, active: boolean) {
   return health.code == null ? '无响应' : endpoint + ' ' + health.code + ' · ' + health.elapsedMs + 'ms';
 }
 
-function ServiceRow({ service, sample, health, last, history, active, framework, onOpen }: {
+function ServiceRow({ service, sample, health, last, active, framework, onOpen }: {
   service: Service;
   sample?: DashboardServiceSample;
   health?: DashboardHealth;
-  history?: DashboardCpuPoint[];
   last?: DashboardRun['services'][string];
   active: boolean;
   framework?: string;
@@ -108,25 +108,13 @@ function ServiceRow({ service, sample, health, last, history, active, framework,
   const Icon = service.kind === 'api' ? CodeXml : Globe2;
   return <section className="dash-service" data-dashboard-service={service.id} data-service={service.id} data-listener={state} data-idle={!live || undefined}>
     <div className="dash-service-row">
-      <details className="dash-inspect">
-        <summary aria-label={service.name + '服务详情'} title={statusLabel}>
-          <span className="dash-service-icon"><Icon size={14} aria-hidden="true" /></span>
-          <span className="dash-service-label">
-            <strong className="dash-truncate" title={service.name}>{service.name}</strong>
-            <small className="dash-truncate">{framework ?? process ?? folder}</small>
-          </span>
-        </summary>
-        <div className="dash-service-details">
-          <div className="dash-detail-line"><code data-key={service.key}>{service.key}</code><code>{folder}</code></div>
-          <p className={check && (check.code == null || check.code < 200 || check.code >= 300) ? 'dash-error' : 'text-muted-foreground'}
-            data-health={check ? check.code ?? 'no-response' : undefined}>{statusLabel}</p>
-          {(process || usage) && <div className="dash-detail-line">
-            {process && <span>{process}</span>}
-            {usage && <><span>CPU <b>{usage.cpu.toFixed(1)}%</b></span><span>内存 <b>{mb(usage.rssKib)} MB</b></span></>}
-          </div>}
-          {live && <Sparkline points={history} tone={service.key === 'WEB' ? 'web' : service.key === 'API' ? 'api' : 'other'} />}
-        </div>
-      </details>
+      <div className="dash-service-main" title={statusLabel}>
+        <span className="dash-service-icon"><Icon size={14} aria-hidden="true" /></span>
+        <span className="dash-service-label">
+          <strong className="dash-truncate">{service.name}</strong>
+          <small className="dash-truncate">{framework ?? process ?? folder}</small>
+        </span>
+      </div>
       <div className="dash-service-address">
         {port == null ? <code>—</code> : <span className="dash-address-list" data-service-addresses>
           <button type="button" className="dash-address" title={`复制 http://localhost:${port}`}
@@ -172,8 +160,9 @@ function ResourceSummary({ active, uptime, usage, history, external }: {
   </details>;
 }
 
-function ProjectQuickActions({ path, git, unconfigured, terminalLimit, onTerminal, onGit, onReveal, onEdit }: {
+function ProjectQuickActions({ path, git, unconfigured, terminalLimit, deploy, onTerminal, onGit, onReveal, onEdit }: {
   path: string;
+  deploy: ProjectDeployState;
   git: DashboardGit | null | undefined;
   unconfigured: boolean;
   terminalLimit: boolean;
@@ -202,6 +191,10 @@ function ProjectQuickActions({ path, git, unconfigured, terminalLimit, onTermina
       </button>
       <button type="button" aria-keyshortcuts="Alt+Meta+R" onClick={onReveal} data-reveal-path>
         <Folder size={16} aria-hidden="true" />在 Finder 中显示<kbd aria-hidden="true">⌥⌘R</kbd>
+      </button>
+      <button type="button" onClick={() => { void deploy.configure(); }} data-dashboard-quick="deploy">
+        <Server size={16} aria-hidden="true" />上传目标
+        <small className="dash-truncate" title={deployLabel(deploy.deploy, deploy.host)}>{deployLabel(deploy.deploy, deploy.host)}</small>
       </button>
       <button type="button" aria-keyshortcuts="Meta+," onClick={onEdit} data-edit-project>
         <Pencil size={16} aria-hidden="true" />编辑配置<kbd aria-hidden="true">⌘,</kbd>
@@ -290,6 +283,10 @@ export function ProjectCard({ project, view, slots, activeSlot, terminals, termi
   const workspace = useRef<HTMLDivElement>(null);
   const overviewContent = useRef<HTMLDivElement>(null);
   const [visitedTerminal, setVisitedTerminal] = useState(false);
+  const [visitedFiles, setVisitedFiles] = useState(false);
+  useEffect(() => { setVisitedFiles(false); }, [project.id]);
+  useEffect(() => { if (view === 'files') setVisitedFiles(true); }, [view]);
+  const deploy = useProjectDeploy(project.id);
   const [readySlot, setReadySlot] = useState<number>();
   const [lastShownView, setLastShownView] = useState<ProjectView>();
   const terminalView = view === 'terminal';
@@ -431,7 +428,7 @@ export function ProjectCard({ project, view, slots, activeSlot, terminals, termi
                   const framework = step?.description.match(/^已识别 ([^，]+)，/u)?.[1];
                   return <ServiceRow key={service.id} service={service} active={active} framework={framework}
                     sample={snapshot?.services.find(sample => sample.id === service.id)} health={health[service.id]}
-                    last={last?.services[service.id]} history={snapshot?.history[service.id]} onOpen={onOpenBrowser} />;
+                    last={last?.services[service.id]} onOpen={onOpenBrowser} />;
                 })}
                 {!active && (snapshot?.conflicts ?? []).map(conflict => <section key={conflict.port} className="dash-alert" role="alert" data-dashboard-conflict={conflict.port}>
                   <span className="h1-status-dot" data-tone="warning" aria-hidden="true" />
@@ -461,13 +458,18 @@ export function ProjectCard({ project, view, slots, activeSlot, terminals, termi
                 <p>此项目不由 Bento 启动，可以直接在终端中开发。需要启动服务时，请在编辑配置中勾选「需要运行」。</p>
               </div>
             </section>}
-            <ProjectQuickActions path={project.path} git={git} unconfigured={unconfigured} terminalLimit={terminalLimit}
+            <ProjectQuickActions path={project.path} git={git} unconfigured={unconfigured} terminalLimit={terminalLimit} deploy={deploy}
               onTerminal={() => { void onNewTerminal(); }} onGit={() => onSelectView('git')}
               onReveal={() => onRevealPath(project.path)} onEdit={() => onEdit()} />
           </div>
           {showRun ? <DashboardOutput project={project} services={services} active={active} last={last} now={now}
             onJump={onOpenLogs} onClear={onClearLogs} />
             : git && <div className="h1-project-scroll" data-workspace-content><DashboardGitCard git={git} now={now} /></div>}
+        </div>
+      </div>
+      <div className="workspace-view" data-workspace-view="files" {...{ inert: shown !== 'files' || view !== 'files' ? '' : undefined }}>
+        <div className="h1-project-scroll" data-workspace-content>
+          {(view === 'files' || visitedFiles) && <ProjectFiles projectId={project.id} active={view === 'files'} target={deploy} onReveal={onRevealPath} />}
         </div>
       </div>
       <div className="workspace-view" data-workspace-view="git" {...{ inert: shown !== 'git' || view !== 'git' ? '' : undefined }}>
@@ -484,6 +486,7 @@ export function ProjectCard({ project, view, slots, activeSlot, terminals, termi
           focused={focused} interactive={terminalInteractive} ready={terminalReady} onReady={setReadySlot} onFocusedSlot={onFocusedTerminal} />}
       </div>
     </div>
+    {deploy.dialog}
     <MotionPresence>{occupied && <ConflictDialog conflict={occupied} onClose={() => setOccupied(undefined)} onConfirm={verifyRelease} />}</MotionPresence>
   </div>;
 }

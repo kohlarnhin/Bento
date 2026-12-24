@@ -276,6 +276,30 @@ pub trait Remote: Sync {
     fn get(&self, remote: &str, local: &Path, cancel: &AtomicBool, progress: &mut Progress<'_>) -> impl Future<Output = Result<u64, String>> + Send;
 }
 
+/// Makes sure the folder `dir` exists on the server, creating missing parents like `mkdir -p`.
+pub async fn ensure_dir<R: Remote>(remote: &R, dir: &str) -> Result<(), String> {
+    if remote.read_dir(dir).await.is_ok() {
+        return Ok(());
+    }
+    let absolute = dir.starts_with('/');
+    let mut path = String::new();
+    for part in dir.split('/').filter(|part| !part.is_empty() && *part != ".") {
+        path = if path.is_empty() { if absolute { format!("/{part}") } else { part.to_string() } } else { format!("{path}/{part}") };
+        if remote.read_dir(&path).await.is_err() {
+            if let Err(error) = remote.mkdir(&path).await {
+                if is_disconnected(&error) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    match remote.read_dir(dir).await {
+        Ok(_) => Ok(()),
+        Err(error) if is_disconnected(&error) => Err(error),
+        Err(error) => Err(format!("无法创建远程目录 {dir}：{error}")),
+    }
+}
+
 /// The plain SFTP session.
 pub struct Plain<'a>(pub &'a SftpSession);
 

@@ -32,6 +32,7 @@ import { importSummary, isRemoteTerminal, REMOTE_TERMINAL_PREFIX, remoteTerminal
 import { activeHostIds, effectiveSpace, emptySpaceMemory, hostHeadings, hostNavigation, HOST_FILTER_KEY, loadSidebarState, PINNED_HOSTS_KEY,
   resolveRemoteModule, savedIdSet, SIDEBAR_SPACE_KEY, SPACE_SHORTCUT_LABEL, toggled, withSearch, type HostFilter, type SidebarSpace, type SpaceMemory } from './lib/sidebarSpaces';
 import { getFilesConnected, setFilesConnected, subscribeFilesConnected } from './lib/remoteSessions';
+import { dropPoint } from './lib/dropPosition';
 import { activeEditor, closeHostDocs, renameHostDocs } from './lib/remoteEditors';
 import Button from './components/ui/button';
 import { Toaster } from './components/ui/sonner';
@@ -77,6 +78,16 @@ const noSnippets: Snippet[] = [];
 const noProjectSnippets: Record<string, Snippet[]> = {};
 const noHosts: SshHost[] = [];
 
+const HOST_VIEWS_KEY = 'bento.remote.hostViews';
+/** The view each host was last left on (files or terminal), kept across launches. */
+function loadHostViews(): Record<string, RemoteView> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(HOST_VIEWS_KEY) ?? '{}');
+    if (!saved || typeof saved !== 'object') return {};
+    return Object.fromEntries(Object.entries(saved).filter(([, view]) => view === 'files' || view === 'terminal')) as Record<string, RemoteView>;
+  } catch { return {}; }
+}
+
 export async function handleSidebarDragDrop(event: DragDropEvent) {
   const sidebar = document.querySelector<HTMLElement>('aside.app-sidebar');
   if (!sidebar || sidebar.inert) return;
@@ -88,8 +99,7 @@ export async function handleSidebarDragDrop(event: DragDropEvent) {
     return;
   }
   const rect = sidebar.getBoundingClientRect();
-  const x = event.position.x / window.devicePixelRatio;
-  const y = event.position.y / window.devicePixelRatio;
+  const { x, y } = dropPoint(event.position);
   if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) {
     context.showHover(null);
     if (event.type === 'drop') sidebarDragPaths = [];
@@ -477,6 +487,12 @@ export function App() {
     }
   }, [selectTerminalSlot]);
 
+  const hostViews = useRef<Record<string, RemoteView>>(loadHostViews());
+  useEffect(() => {
+    if (!remote || hostViews.current[remote.hostId] === remote.view) return;
+    hostViews.current = { ...hostViews.current, [remote.hostId]: remote.view };
+    try { localStorage.setItem(HOST_VIEWS_KEY, JSON.stringify(hostViews.current)); } catch { /* storage full or blocked */ }
+  }, [remote]);
   const openRemoteTerminal = useCallback(async (hostId: string) => {
     const id = remoteTerminalId(hostId);
     if (dialogOpen.current || creatingTerminals.current.has(id)) return;
@@ -494,6 +510,8 @@ export function App() {
   }, []);
   const selectHost = useCallback((hostId: string) => {
     setActiveLogProject(null);
+    // A host reopens on the view it was left on: files stay files, unlike a project.
+    if (hostViews.current[hostId] === 'files') { setRemote({ hostId, view: 'files' }); return; }
     const slots = getProjectTerminalSlots(remoteTerminalId(hostId));
     if (slots.length) setRemote({ hostId, view: 'terminal' });
     else void openRemoteTerminal(hostId);

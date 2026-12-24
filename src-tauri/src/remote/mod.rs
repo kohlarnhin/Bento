@@ -62,18 +62,26 @@ pub fn host(id: &str) -> Result<SshHost, String> {
 /// so hosts imported with one shared key ask only once. False when the host has no encrypted key
 /// of its own or the passphrase does not unlock it.
 pub fn remember_key_passphrase(host_id: &str, passphrase: &str) -> Result<bool, String> {
+    remember_passphrase_for(host_id, None, passphrase)
+}
+
+/// Like [`remember_key_passphrase`]; `prompted` is the key file ssh's prompt named, used for a
+/// host that has no key file of its own (its keys come from ~/.ssh/config or ssh's defaults).
+pub fn remember_passphrase_for(host_id: &str, prompted: Option<&str>, passphrase: &str) -> Result<bool, String> {
     let conn = crate::open_project_db()?;
     let host = hosts::get(&conn, host_id)?;
     let home = home_text();
     let key_of = |host: &SshHost| (host.auth == AuthMethod::Key)
         .then(|| host.key_path.as_deref().filter(|key| !key.is_empty()).map(|key| ssh_args::expand_home(key, home.as_deref())))
         .flatten();
-    let Some(key) = key_of(&host) else { return Ok(false) };
+    let own = key_of(&host);
+    let Some(key) = own.clone().or_else(|| prompted.map(|path| ssh_args::expand_home(path, home.as_deref()))) else { return Ok(false) };
     if !sftp::passphrase_unlocks(std::path::Path::new(&key), passphrase) {
         return Ok(false);
     }
     let changes: Vec<(String, Option<String>)> = hosts::list(&conn)?.iter()
         .filter(|other| other.id == host.id || key_of(other).as_deref() == Some(key.as_str()))
+        .filter(|other| own.is_some() || other.id == host.id || key_of(other).is_some())
         .map(|other| (termius::passphrase_account(&other.id), Some(passphrase.to_string())))
         .collect();
     vault::update(&changes)?;
@@ -356,8 +364,8 @@ pub mod vault {
                     "passphrase" => passphrase(host),
                     _ => None,
                 });
-                let remember: askpass::channel::Remember = Arc::new(|host: &str, passphrase: &str| {
-                    super::remember_key_passphrase(host, passphrase).map_err(|err| eprintln!("[askpass] {err}")).unwrap_or(false)
+                let remember: askpass::channel::Remember = Arc::new(|host: &str, prompted: Option<&str>, passphrase: &str| {
+                    super::remember_passphrase_for(host, prompted, passphrase).map_err(|err| eprintln!("[askpass] {err}")).unwrap_or(false)
                 });
                 askpass::channel::Server::start(&dir, lookup, remember).map_err(|err| eprintln!("[askpass] {err}")).ok()
             }).as_ref()?;
@@ -1134,7 +1142,7 @@ impl RemoteState {
 #[tauri::command]
 pub async fn sftp_upload_prepare(
     app: AppHandle, state: State<'_, RemoteState>, host_id: String, transfer_id: String, paths: Vec<String>, remote_dir: String,
-    sudo: Option<bool>,
+    sudo: Option<bool>, create_dir: Option<bool>,
 ) -> Result<tree::PlanView, String> {
     let paths: Vec<PathBuf> = paths.iter().map(|path| PathBuf::from(crate::expand_tilde(path))).collect();
     if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
@@ -1142,6 +1150,14 @@ pub async fn sftp_upload_prepare(
     }
     let (session, auth) = operation(&state, &host_id, sudo).await?;
     let (_guard, cancel) = start_transfer(&state, &transfer_id)?;
+    if create_dir.unwrap_or(false) {
+        // A project's files go to the same relative folder under its target, which may not exist yet.
+        let made = match &auth {
+            Some(auth) => tree::ensure_dir(&sudo::Sudo { opener: session.as_ref(), auth: auth.clone() }, &remote_dir).await,
+            None => tree::ensure_dir(&tree::Plain(&session.sftp), &remote_dir).await,
+        };
+        state.checked(&host_id, made).await?;
+    }
     let scan = {
         let (app, host, id, cancel) = (app.clone(), host_id.clone(), transfer_id.clone(), cancel.clone());
         tokio::task::spawn_blocking(move || tree::scan_local(&paths, &cancel, &mut scan_reporter(&app, &host, &id)))

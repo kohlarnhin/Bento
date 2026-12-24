@@ -55,10 +55,12 @@ pub fn classify(prompt: &str, mode: Option<&str>, address: &str, key: Option<&st
     }
     let lower = prompt.to_lowercase();
     if lower.contains("passphrase") {
-        if let Some(key) = key.filter(|key| !key.is_empty()) {
-            if prompt.contains(key) {
-                return Question::Passphrase;
-            }
+        match key.filter(|key| !key.is_empty()) {
+            Some(key) if prompt.contains(key) => return Question::Passphrase,
+            // A host without a key file of its own (keys from ~/.ssh/config or ssh's defaults):
+            // whichever key ssh asks about is the one this host uses.
+            None if prompt_key(prompt).is_some() => return Question::Passphrase,
+            _ => {}
         }
         return Question::Ask { echo: false };
     }
@@ -75,6 +77,13 @@ pub fn classify(prompt: &str, mode: Option<&str>, address: &str, key: Option<&st
     }
     let echo = lower.contains("yes/no") || lower.contains("(yes") || lower.contains("fingerprint])");
     Question::Ask { echo }
+}
+
+/// The key file named by ssh's passphrase prompt (`Enter passphrase for key '/path':`).
+pub fn prompt_key(prompt: &str) -> Option<&str> {
+    let start = prompt.find('\'')? + 1;
+    let end = start + prompt[start..].rfind('\'')?;
+    Some(&prompt[start..end]).filter(|path| !path.is_empty())
 }
 
 /// ssh's questions about trusting a host key (new, changed or updated keys).
@@ -141,9 +150,9 @@ pub mod channel {
 
     /// Looks up a host's saved secret: `(host id, "password" | "passphrase")`.
     pub type Lookup = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
-    /// Keeps a key passphrase typed on a host's terminal: `(host id, passphrase)`, true when it
-    /// unlocked the host's key and was saved.
-    pub type Remember = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+    /// Keeps a key passphrase typed on a host's terminal: `(host id, key file named by ssh's
+    /// prompt, passphrase)`, true when it unlocked the host's key and was saved.
+    pub type Remember = Arc<dyn Fn(&str, Option<&str>, &str) -> bool + Send + Sync>;
 
     struct Grant {
         host: String,
@@ -256,17 +265,18 @@ pub mod channel {
             return;
         }
         let line = line.strip_suffix('\n').unwrap_or(&line);
-        let mut parts = line.splitn(3, ' ');
+        let mut parts = line.splitn(4, ' ');
         let (token, kind) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         if kind == REMEMBER_PASSPHRASE {
             // A passphrase typed on the terminal: kept only if it unlocks the host's key (checked
             // by `remember`), and at most once per token. A wrong one typed first does not use
             // the token up, so the right one typed after it is still kept.
+            let key = parts.next().filter(|key| *key != "-").and_then(unhex);
             let secret = parts.next().unwrap_or("");
             let host = lock(grants).get(token)
                 .filter(|grant| !secret.is_empty() && !grant.used.iter().any(|used| used == REMEMBER_PASSPHRASE))
                 .map(|grant| grant.host.clone());
-            let saved = host.is_some_and(|host| remember(&host, secret));
+            let saved = host.is_some_and(|host| remember(&host, key.as_deref(), secret));
             if saved {
                 if let Some(grant) = lock(grants).get_mut(token) {
                     grant.used.push(REMEMBER_PASSPHRASE.to_string());
@@ -299,7 +309,19 @@ pub mod channel {
     pub const REMEMBER_PASSPHRASE: &str = "remember-passphrase";
 
     /// The helper side: gives Bento the passphrase typed on the terminal to keep; true when saved.
-    pub fn remember(socket: &Path, token: &str, secret: &str) -> bool {
+    fn hex(text: &str) -> String {
+        text.bytes().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn unhex(text: &str) -> Option<String> {
+        if text.len() % 2 != 0 {
+            return None;
+        }
+        let bytes = (0..text.len()).step_by(2).map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    pub fn remember(socket: &Path, token: &str, key: Option<&str>, secret: &str) -> bool {
         if secret.is_empty() || secret.contains('\n') {
             return false;
         }
@@ -308,7 +330,8 @@ pub mod channel {
         if stream.set_read_timeout(Some(Duration::from_secs(120))).is_err() {
             return false;
         }
-        if stream.write_all(format!("{token} {REMEMBER_PASSPHRASE} {secret}\n").as_bytes()).is_err() {
+        let key = key.filter(|key| !key.is_empty()).map(hex).unwrap_or_else(|| "-".to_string());
+        if stream.write_all(format!("{token} {REMEMBER_PASSPHRASE} {key} {secret}\n").as_bytes()).is_err() {
             return false;
         }
         let mut reply = String::new();
@@ -332,14 +355,14 @@ pub mod channel {
 pub mod channel {
     use std::path::Path;
     pub fn fetch(_socket: &Path, _token: &str, _kind: &str) -> Option<String> { None }
-    pub fn remember(_socket: &Path, _token: &str, _secret: &str) -> bool { false }
+    pub fn remember(_socket: &Path, _token: &str, _key: Option<&str>, _secret: &str) -> bool { false }
 }
 
 /// The helper side: keeps a passphrase the person typed for the host's own key, so the next
 /// connection does not ask again. Bento checks it against the key file before saving.
-pub fn remember_from_env(secret: &str) -> bool {
+pub fn remember_from_env(prompt: &str, secret: &str) -> bool {
     let (Some(socket), Ok(token)) = (std::env::var_os(ENV_SOCKET), std::env::var(ENV_TOKEN)) else { return false };
-    channel::remember(Path::new(&socket), &token, secret)
+    channel::remember(Path::new(&socket), &token, prompt_key(prompt), secret)
 }
 
 /// Marks that the saved secret was handed to this ssh process once; true the first time.
@@ -456,7 +479,7 @@ pub fn run(lookup: impl Fn(&str, Question) -> Option<String>) -> Option<i32> {
                     Some(secret) => {
                         // A typed passphrase for the host's key (none saved, or the saved one
                         // was wrong) is kept so the next connection fills it in.
-                        if kind == "passphrase" && remember_from_env(&secret) {
+                        if kind == "passphrase" && remember_from_env(&prompt, &secret) {
                             tty::say(REMEMBERED_NOTICE);
                         }
                         answer(&secret)
@@ -487,6 +510,10 @@ mod tests {
             "a jump host never gets this host's password");
         assert_eq!(classify("Enter passphrase for key '/Users/me/.ssh/bento-termius/deploy': ", None, "h", key), Question::Passphrase);
         assert_eq!(classify("Enter passphrase for key '/Users/me/.ssh/id_rsa': ", None, "h", key), Question::Ask { echo: false });
+        assert_eq!(classify("Enter passphrase for key '/Users/me/.ssh/id_rsa': ", None, "h", None), Question::Passphrase,
+            "a host using ~/.ssh/config keys takes whichever key ssh asks about");
+        assert_eq!(prompt_key("Enter passphrase for key '/Users/me/my keys/id rsa': "), Some("/Users/me/my keys/id rsa"));
+        assert_eq!(prompt_key("Enter passphrase: "), None);
         assert_eq!(classify("Are you sure you want to continue connecting (yes/no/[fingerprint])? ", None, "h", None), Question::HostKey);
         let full = "The authenticity of host '[127.0.0.1]:2222 ([127.0.0.1]:2222)' can't be established.\nED25519 key fingerprint is SHA256:Ro.\n\
 This key is not known by any other names\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";
@@ -527,7 +554,7 @@ This key is not known by any other names\nAre you sure you want to continue conn
                 ("h1", "passphrase") => Some("pp".to_string()),
                 _ => None,
             }
-        }), Arc::new(|host: &str, secret: &str| host == "h1" && secret == "right pass")).unwrap();
+        }), Arc::new(|host: &str, _key: Option<&str>, secret: &str| host == "h1" && secret == "right pass")).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         let token = server.grant("h1").unwrap();
@@ -542,11 +569,11 @@ This key is not known by any other names\nAre you sure you want to continue conn
         assert_eq!(channel::fetch(&socket, &other, "password"), None);
         assert_eq!(lookups.load(Ordering::SeqCst), 3, "forged tokens and used kinds never reach the vault");
         let typed = server.grant("h1").unwrap();
-        assert!(!channel::remember(&socket, &typed, "wrong"), "a passphrase that does not unlock the key is not kept");
-        assert!(channel::remember(&socket, &typed, "right pass"), "the right one typed after a wrong one is kept");
-        assert!(!channel::remember(&socket, &typed, "right pass"), "once per token");
-        assert!(!channel::remember(&socket, "forged", "right pass"));
-        assert!(!channel::remember(&socket, &other, "right pass"), "only for the token's own host");
+        assert!(!channel::remember(&socket, &typed, None, "wrong"), "a passphrase that does not unlock the key is not kept");
+        assert!(channel::remember(&socket, &typed, None, "right pass"), "the right one typed after a wrong one is kept");
+        assert!(!channel::remember(&socket, &typed, None, "right pass"), "once per token");
+        assert!(!channel::remember(&socket, "forged", None, "right pass"));
+        assert!(!channel::remember(&socket, &other, None, "right pass"), "only for the token's own host");
         drop(server);
         assert!(!socket.exists());
         let _ = std::fs::remove_dir_all(&dir);

@@ -8,7 +8,7 @@ import {
 const ease = gsap.parseEase('sine.out');
 
 export function useProjectViewMotion(workspace: RefObject<HTMLDivElement>, view: ProjectView, reduced: boolean) {
-  const initial = blendProjectViews({ overview: 0, git: 0, terminal: 0 }, view, 1);
+  const initial = blendProjectViews({ overview: 0, git: 0, files: 0, terminal: 0 }, view, 1);
   const painted = useRef({ surface: initial, content: initial });
 
   useLayoutEffect(() => {
