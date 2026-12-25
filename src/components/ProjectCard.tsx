@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import gsap from 'gsap';
 import { invoke } from '@tauri-apps/api/core';
-import { ArrowUpRight, CodeXml, Copy, Folder, GitBranch, Globe2, Maximize2, Minimize2, Pencil, Play, Server, Square, SquareTerminal } from 'lucide-react';
+import { ArrowUpRight, CodeXml, Copy, Folder, GitBranch, Globe2, Maximize2, Minimize2, Pencil, Play, Server, Square } from 'lucide-react';
 import type {
   DashboardConflict, DashboardCpuPoint, DashboardGit, DashboardHealth, DashboardRun, DashboardServiceSample, DashboardUsage,
   PortConflict, ProjectConfig, ProjectRuntimeStatus, ProjectStatus, ProjectView, Service, Snippet, SnippetChange,
@@ -160,13 +160,11 @@ function ResourceSummary({ active, uptime, usage, history, external }: {
   </details>;
 }
 
-function ProjectQuickActions({ path, git, unconfigured, terminalLimit, deploy, onTerminal, onGit, onReveal, onEdit }: {
+function ProjectQuickActions({ path, git, unconfigured, deploy, onGit, onReveal, onEdit }: {
   path: string;
   deploy: ProjectDeployState;
   git: DashboardGit | null | undefined;
   unconfigured: boolean;
-  terminalLimit: boolean;
-  onTerminal: () => void;
   onGit: () => void;
   onReveal: () => void;
   onEdit: () => void;
@@ -181,9 +179,6 @@ function ProjectQuickActions({ path, git, unconfigured, terminalLimit, deploy, o
       <button type="button" title={`复制 ${path}`} onClick={() => copyText(path, '已复制项目路径')} data-dashboard-quick="path">
         <Copy size={16} aria-hidden="true" />项目路径
         <small className="dash-truncate dash-quick-path">{path}</small>
-      </button>
-      <button type="button" aria-keyshortcuts="Meta+T" disabled={terminalLimit} onClick={onTerminal} data-dashboard-quick="terminal">
-        <SquareTerminal size={16} aria-hidden="true" />新终端<kbd aria-hidden="true">⌘T</kbd>
       </button>
       <button type="button" onClick={onGit} data-dashboard-quick="git">
         <GitBranch size={16} aria-hidden="true" />查看改动
@@ -290,7 +285,6 @@ export function ProjectCard({ project, view, slots, activeSlot, terminals, termi
   const [readySlot, setReadySlot] = useState<number>();
   const [lastShownView, setLastShownView] = useState<ProjectView>();
   const terminalView = view === 'terminal';
-  const terminalLimit = slots.length >= maxTerminals;
   const mountTerminal = slots.includes(activeSlot) && (terminalView || visitedTerminal);
   const terminalReady = readySlot === activeSlot;
   const shown = readyProjectView(view, lastShownView, terminalReady, git !== undefined);
@@ -458,8 +452,7 @@ export function ProjectCard({ project, view, slots, activeSlot, terminals, termi
                 <p>此项目不由 Bento 启动，可以直接在终端中开发。需要启动服务时，请在编辑配置中勾选「需要运行」。</p>
               </div>
             </section>}
-            <ProjectQuickActions path={project.path} git={git} unconfigured={unconfigured} terminalLimit={terminalLimit} deploy={deploy}
-              onTerminal={() => { void onNewTerminal(); }} onGit={() => onSelectView('git')}
+            <ProjectQuickActions path={project.path} git={git} unconfigured={unconfigured} deploy={deploy} onGit={() => onSelectView('git')}
               onReveal={() => onRevealPath(project.path)} onEdit={() => onEdit()} />
           </div>
           {showRun ? <DashboardOutput project={project} services={services} active={active} last={last} now={now}
